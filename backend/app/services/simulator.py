@@ -72,7 +72,7 @@ def simulate(
     scale_rows = scale_rows_for(db, student_id)
     marks = eligible_marks(db, student_id)
     current_gpa = calculate_cgpa(marks, scale_rows, strict=False)
-    completed = completed_credit_hours(marks)
+    completed = completed_credit_hours(marks, scale_rows)
     max_gpa = _max_grade_points(scale_rows)
 
     owned: Dict[str, PlannedCourse] = {}

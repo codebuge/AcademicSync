@@ -15,8 +15,7 @@ oauth2_scheme = OAuth2PasswordBearer(
     auto_error=False
 )
 
-# Supabase signs with a shared secret (HS256) or, on projects using signing
-# keys, with a private key whose public half it serves here.
+# Supabase signs logins with a private key and serves the public half here.
 _jwks_client = jwt.PyJWKClient(
     f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/.well-known/jwks.json", timeout=5
 ) if settings.SUPABASE_URL else None
@@ -26,10 +25,13 @@ def _verified_claims(token: str) -> dict:
     """The token's claims. Raises jwt.PyJWTError unless its signature is valid."""
     # leeway: Supabase's clock may run a few seconds ahead of this server's.
     options = {"options": {"verify_aud": False}, "leeway": 10}
-    if _jwks_client and jwt.get_unverified_header(token).get("alg") != "HS256":
+    # With Supabase configured only its keys count. A shared secret must not be
+    # accepted as well: anyone who learns or guesses it could sign in as anybody.
+    if _jwks_client:
         key = _jwks_client.get_signing_key_from_jwt(token).key
         return jwt.decode(token, key, algorithms=["ES256", "RS256"], **options)
 
+    # Local runs and tests without Supabase.
     error = jwt.InvalidTokenError("No JWT secret configured")
     for secret in filter(None, (settings.SUPABASE_JWT_SECRET, settings.SECRET_KEY)):
         try:
@@ -68,13 +70,12 @@ def get_current_user(
         user_metadata = payload.get("user_metadata") or {}
         full_name = user_metadata.get("full_name") if isinstance(user_metadata, dict) else None
         current_semester = user_metadata.get("current_semester", 1) if isinstance(user_metadata, dict) else 1
-        role = user_metadata.get("role", "student") if isinstance(user_metadata, dict) else "student"
 
         user = User(
             id=user_id,
             email=email,
             full_name=full_name,
-            role=role if isinstance(role, str) else "student",
+            role="student",  # never from user_metadata: users can edit that themselves
             current_semester=current_semester if isinstance(current_semester, int) else 1
         )
         db.add(user)

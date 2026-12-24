@@ -71,6 +71,8 @@ class MarkResponse(MarkBase):
     status: str
     source: str
     retake_of_mark_id: Optional[str] = None
+    # True when another attempt at the course counts instead. Filled by GET /marks.
+    replaced: bool = False
     created_at: datetime
     updated_at: datetime
 

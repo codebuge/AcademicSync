@@ -259,7 +259,7 @@ def calculate_gpa(
             from app.core.config import settings
             retake_policy = settings.RETAKE_POLICY
         except Exception:
-            retake_policy = "replace"
+            retake_policy = "best_of"
 
     marks = resolve_retakes(marks, scale_rows, retake_policy)
 
@@ -599,7 +599,7 @@ def compute_course_impact(
         from app.core.config import settings as _settings
         marks = resolve_retakes(marks, scale_rows, _settings.RETAKE_POLICY)
     except Exception:
-        marks = resolve_retakes(marks, scale_rows, "replace")
+        marks = resolve_retakes(marks, scale_rows, "best_of")
 
     scored = []
     for m in marks:
@@ -659,20 +659,23 @@ VALID_RETAKE_POLICIES = ("replace", "best_of", "all")
 def resolve_retakes(
     marks: List[Any],
     scale_rows: List[Any] = None,
-    policy: str = "replace",
+    policy: str = "best_of",
 ) -> List[Any]:
     """
     Applies the institution's grade-replacement policy to a list of marks,
-    dropping attempts that a retake supersedes.
+    dropping attempts that no longer count.
 
     Policies:
+      best_of  -> all linked attempts at a course are compared and the highest
+                  score wins; ties keep the newest. Excluded-grade attempts
+                  (I/P/NP/W) never win, since they carry no grade points.
       replace  -> the newer attempt wins; every earlier attempt in the chain
                   is dropped, even if the student did worse.
-      best_of  -> the attempt with the highest grade points wins; ties keep
-                  the newest. Excluded-grade attempts (I/P/NP/W) never win,
-                  since they carry no grade points.
       all      -> nothing is dropped; every attempt counts (the behaviour
                   before retakes existed).
+
+    Only verified/locked attempts take part: an unconfirmed retake must not
+    replace a confirmed grade.
 
     Only supersedes attempts that are present in `marks`. A semester-GPA call
     passes one semester's marks, so a retake sitting in a later semester
@@ -685,42 +688,42 @@ def resolve_retakes(
     if policy not in VALID_RETAKE_POLICIES or policy == "all":
         return list(marks)
 
-    by_id = {getattr(m, "id", None): m for m in marks}
+    def is_confirmed(mark):
+        status = getattr(mark, "status", None) or getattr(mark, "verification_status", None) or ""
+        return status.lower() in GPA_ELIGIBLE_STATUSES
+
     superseded = set()
 
-    for m in marks:
-        original_id = getattr(m, "retake_of_mark_id", None)
-        if not original_id or original_id not in by_id:
-            continue
-
-        original = by_id[original_id]
-        if policy == "replace":
-            superseded.add(original_id)
-            continue
-
-        # best_of: keep whichever attempt scores higher.
-        def points_of(mark):
-            if is_excluded_grade(getattr(mark, "letter_grade", None)):
-                return None
+    if policy == "replace":
+        superseded = {getattr(m, "retake_of_mark_id", None) for m in marks if is_confirmed(m)}
+    else:
+        def counts(mark):
+            if not is_confirmed(mark) or is_excluded_grade(getattr(mark, "letter_grade", None)):
+                return False
             try:
-                return score_to_gpa(mark.score, scale_rows or [])
+                return score_to_gpa(mark.score, scale_rows or []) is not None
             except ScoreOutOfRangeError:
-                return None
+                return False
 
-        new_points = points_of(m)
-        old_points = points_of(original)
+        # Every linked attempt ends up in one shared list, oldest first,
+        # however the links run (a chain, or two retakes of one original).
+        attempts_of = {getattr(m, "id", None): [m] for m in marks}
+        for m in marks:
+            earlier = attempts_of.get(getattr(m, "retake_of_mark_id", None) or "")
+            mine = attempts_of[getattr(m, "id", None)]
+            if earlier is None or earlier is mine:
+                continue
+            earlier.extend(mine)
+            for attempt in mine:
+                attempts_of[attempt.id] = earlier
 
-        if new_points is None and old_points is None:
-            continue
-        if old_points is None:
-            superseded.add(original_id)
-        elif new_points is None:
-            superseded.add(getattr(m, "id", None))
-        elif new_points >= old_points:
-            superseded.add(original_id)
-        else:
-            superseded.add(getattr(m, "id", None))
+        for attempts in {id(a): a for a in attempts_of.values()}.values():
+            graded = [a for a in attempts if counts(a)]
+            if len(attempts) > 1 and graded:
+                best = max(reversed(graded), key=lambda a: a.score)
+                superseded.update(a.id for a in attempts if a is not best and is_confirmed(a))
 
+    superseded.discard(None)
     if not superseded:
         return list(marks)
     return [m for m in marks if getattr(m, "id", None) not in superseded]

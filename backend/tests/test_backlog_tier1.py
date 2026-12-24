@@ -41,6 +41,27 @@ class TestResolveRetakes:
         marks = [m("orig", 61.0), m("new", 95.0, retake_of="orig")]
         assert [x.id for x in resolve_retakes(marks, [], "best_of")] == ["new"]
 
+    def test_best_of_compares_every_attempt_not_just_neighbours(self):
+        # The best is first, so comparing pairs would keep both "a" and "c".
+        chain = [m("a", 95.0), m("b", 61.0, retake_of="a"), m("c", 70.0, retake_of="b")]
+        for marks in (chain, chain[::-1]):
+            assert [x.id for x in resolve_retakes(marks, [], "best_of")] == ["a"]
+        # Two retakes of the same original.
+        fork = [m("a", 50.0), m("b", 95.0, retake_of="a"), m("c", 70.0, retake_of="a")]
+        assert [x.id for x in resolve_retakes(fork, [], "best_of")] == ["b"]
+
+    def test_best_of_compares_scores_and_a_tie_keeps_the_newest(self):
+        same_grade = [m("a", 97.0), m("b", 95.0, retake_of="a")]
+        assert [x.id for x in resolve_retakes(same_grade, [], "best_of")] == ["a"]
+        tie = [m("a", 80.0), m("b", 80.0, retake_of="a")]
+        assert [x.id for x in resolve_retakes(tie, [], "best_of")] == ["b"]
+
+    def test_an_unconfirmed_retake_replaces_nothing(self):
+        marks = [m("a", 50.0), m("b", 95.0, retake_of="a", status="draft")]
+        for policy in ("best_of", "replace"):
+            assert "a" in [x.id for x in resolve_retakes(marks, [], policy)]
+        assert calculate_cgpa(marks, []) == 1.0
+
     def test_best_of_never_lets_an_excluded_grade_win(self):
         # Withdrawing from a retake must not erase the grade already earned.
         marks = [m("orig", 95.0), m("new", 0.0, retake_of="orig", letter="W")]
@@ -103,6 +124,51 @@ class TestRetakeApi:
 
         # The failed attempt no longer drags the CGPA down.
         assert client.get("/api/cgpa", headers=auth(sid)).json()["cgpa"] == 4.0
+
+    def test_a_lower_retake_does_not_reduce_the_cgpa(self, client, Session):
+        sid = make_user(Session, "retake-low-" + uuid.uuid4().hex[:6] + "@test.com")
+        old = add_mark(Session, sid, "Calculus", 95.0, 3.0, semester="Fall 2023")
+        new = client.post("/api/marks", headers=auth(sid), json={
+            "course_name": "Calculus", "score": 50.0, "max_score": 100.0,
+            "semester": "Fall 2024", "credit_hours": 3.0, "retake_of_mark_id": old}).json()["id"]
+
+        for path in ("cgpa", "export"):
+            assert client.get("/api/" + path, headers=auth(sid)).json()["cgpa"] == 4.0
+        assert client.get("/api/dashboard/summary", headers=auth(sid)).json()["current_cgpa"] == 4.0
+        replaced = {x["id"]: x["replaced"] for x in client.get("/api/marks", headers=auth(sid)).json()}
+        assert replaced == {old: False, new: True}
+
+    def test_a_retaken_course_counts_its_credits_once_everywhere(self, client, Session):
+        sid = make_user(Session, "retake-cr-" + uuid.uuid4().hex[:6] + "@test.com")
+        add_mark(Session, sid, "Physics", 95.0, 3.0, semester="Fall 2023")
+        old = add_mark(Session, sid, "Calculus", 50.0, 3.0, semester="Fall 2023")
+        retake = client.post("/api/marks", headers=auth(sid), json={
+            "course_name": "Calculus", "score": 95.0, "max_score": 100.0,
+            "semester": "Fall 2024", "credit_hours": 3.0, "retake_of_mark_id": old})
+        assert retake.status_code == 201, retake.text
+        course = client.post("/api/planned-courses", headers=auth(sid), json={
+            "semester": "Spring 2025", "course_name": "Networks", "credit_hours": 3.0}).json()
+        goal = client.post("/api/goals", headers=auth(sid), json={
+            "target_gpa": 3.8, "target_type": "cumulative"}).json()
+
+        def get(path):
+            return client.get("/api/" + path, headers=auth(sid)).json()
+
+        assert get("dashboard/summary")["total_credit_hours"] == 6.0
+        assert get("gpa/history")["total_credit_hours"] == 6.0
+        assert get("export")["total_credit_hours"] == 6.0
+        assert get("cgpa")["total_verified_credits"] == 6.0
+        # Each semester still shows the credits taken in it.
+        assert [s["credit_hours"] for s in get("gpa/history")["semesters"]] == [6.0, 3.0]
+
+        projection = client.post("/api/goals/" + goal["id"] + "/projection", headers=auth(sid)).json()
+        assert projection["completed_credit_hours"] == 6.0
+        # Straight As once the retake replaces the fail, so more As stay at 4.0.
+        assert projection["expected_case"]["projected_gpa"] == 4.0
+        # (4.0*6 + 1.0*3) / 9; counting the failed attempt's credits gives 3.25.
+        sim = client.post("/api/simulate", headers=auth(sid), json={
+            "hypothetical_grades": {course["id"]: "D"}}).json()
+        assert sim["projected_gpa"] == 3.0, sim
 
     def test_cannot_retake_another_students_mark(self, client, Session):
         a = make_user(Session, "retake-a-" + uuid.uuid4().hex[:6] + "@test.com")

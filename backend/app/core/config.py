@@ -44,10 +44,10 @@ class Settings(BaseSettings):
     HONORS_CGPA: float = 3.5
 
     # Grade replacement policy for retaken courses:
-    #   replace  -> the newer attempt supersedes the original
     #   best_of  -> the highest-scoring attempt counts, others are dropped
+    #   replace  -> the newer attempt supersedes the original
     #   all      -> every attempt counts (no replacement)
-    RETAKE_POLICY: str = "replace"
+    RETAKE_POLICY: str = "best_of"
 
     # Redis for rate limiting (standard Redis URL or Upstash REST)
     REDIS_URL: Optional[str] = None

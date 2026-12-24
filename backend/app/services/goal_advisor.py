@@ -10,6 +10,7 @@ from typing import Any, List, Optional, Tuple, TypedDict
 
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db.models import AcademicGoal, GradingScaleRow, Mark, PlannedCourse
 from app.services.calculations import (
     GPA_ELIGIBLE_STATUSES,
@@ -19,6 +20,7 @@ from app.services.calculations import (
     calculate_gpa,
     get_cgpa_projection,
     is_excluded_grade,
+    resolve_retakes,
     score_to_gpa,
 )
 
@@ -99,13 +101,13 @@ def historical_average_grade_points(
     The student's own credit-weighted average grade points so far — the basis
     for the expected-case scenario.
 
-    Excludes I/P/NP/W/FRZ grades and out-of-range scores. Returns None when
+    Excludes I/P/NP/W/FRZ grades, out-of-range scores and replaced attempts. Returns None when
     there is no history to average (a first-semester student), so callers
     pick an explicit fallback rather than treating "no data" as 0.0.
     """
     total_points = 0.0
     total_credits = 0.0
-    for m in marks:
+    for m in resolve_retakes(marks, scale_rows, settings.RETAKE_POLICY):
         if (getattr(m, "status", "") or "").lower() not in GPA_ELIGIBLE_STATUSES:
             continue
         if is_excluded_grade(getattr(m, "letter_grade", None)):
@@ -127,10 +129,13 @@ def historical_average_grade_points(
     return round(total_points / total_credits, 4)
 
 
-def completed_credit_hours(marks: List[Any]) -> float:
-    """Credit hours that actually carry grade points (excluded codes don't)."""
+def completed_credit_hours(marks: List[Any], scale_rows: List[Any] = None) -> float:
+    """
+    Credit hours behind the GPA of these (verified/locked) marks: excluded
+    codes carry none, and a retaken course counts once, as in calculate_gpa.
+    """
     total = 0.0
-    for m in marks:
+    for m in resolve_retakes(marks, scale_rows, settings.RETAKE_POLICY):
         if is_excluded_grade(getattr(m, "letter_grade", None)):
             continue
         total += getattr(m, "credit_hours", 0.0) or 0.0
@@ -277,7 +282,7 @@ def get_projection_scenarios(
     else:
         current_gpa = calculate_cgpa(marks, scale_rows, strict=False)
 
-    completed = completed_credit_hours(marks)
+    completed = completed_credit_hours(marks, scale_rows)
     remaining = get_remaining_credit_hours(db, student_id, semester)
     remaining += max(0.0, extra_credit_hours)
 

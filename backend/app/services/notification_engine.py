@@ -32,9 +32,10 @@ from sqlalchemy.orm import Session
 from app.db.models import AcademicGoal, Mark, Notification, PlannedCourse, User
 from app.core.config import settings
 from app.services.calculations import (
-    GPA_ELIGIBLE_STATUSES, calculate_cgpa, is_excluded_grade,
+    GPA_ELIGIBLE_STATUSES, calculate_cgpa,
 )
 from app.services.goal_advisor import (
+    completed_credit_hours,
     eligible_marks,
     get_projection_scenarios,
     list_goals,
@@ -289,10 +290,7 @@ def _check_academic_standing(
         return []
 
     cgpa = calculate_cgpa(marks, scale_rows, strict=False)
-    total_credits = sum(
-        (m.credit_hours or 0.0) for m in marks
-        if not is_excluded_grade(getattr(m, "letter_grade", None))
-    )
+    total_credits = completed_credit_hours(marks, scale_rows)
     created: List[Notification] = []
 
     if cgpa < probation_cgpa:

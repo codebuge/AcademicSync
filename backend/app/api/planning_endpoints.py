@@ -35,7 +35,7 @@ from app.services.calculations import (
     order_semesters, resolve_retakes, score_to_letter_grade_default,
 )
 from app.services.goal_advisor import (
-    GoalValidationError, create_goal, eligible_marks, get_goal,
+    GoalValidationError, completed_credit_hours, create_goal, eligible_marks, get_goal,
     get_projection_scenarios, latest_goal, list_goals, scale_rows_for,
 )
 from app.services.recommendation_engine import get_recommendations
@@ -424,10 +424,7 @@ def _build_gpa_trend(db: Session, student_id: str, scale_rows) -> List[GpaTrendP
     for semester in order_semesters(marks):
         semester_marks = by_semester[semester]
         running.extend(semester_marks)
-        credits = sum(
-            (m.credit_hours or 0.0) for m in semester_marks
-            if not is_excluded_grade(getattr(m, "letter_grade", None))
-        )
+        credits = completed_credit_hours(semester_marks, scale_rows)
         trend.append(GpaTrendPoint(
             semester=semester,
             gpa=calculate_gpa(semester_marks, scale_rows, strict=False),
@@ -455,10 +452,7 @@ def get_dashboard_summary(
         scale_rows = scale_rows_for(db, current_user.id)
         marks = eligible_marks(db, current_user.id)
         cgpa = calculate_cgpa(marks, scale_rows, strict=False)
-        total_credits = sum(
-            (m.credit_hours or 0.0) for m in marks
-            if not is_excluded_grade(getattr(m, "letter_grade", None))
-        )
+        total_credits = completed_credit_hours(marks, scale_rows)
 
         goal = latest_goal(db, current_user.id)
         scenarios = get_projection_scenarios(db, current_user.id, goal) if goal else None
@@ -541,10 +535,7 @@ def get_semester_comparison(
     for semester in order_semesters(marks):
         semester_marks = by_semester[semester]
         running.extend(semester_marks)
-        credits = sum(
-            (m.credit_hours or 0.0) for m in semester_marks
-            if not is_excluded_grade(getattr(m, "letter_grade", None))
-        )
+        credits = completed_credit_hours(semester_marks, scale_rows)
         semesters.append(SemesterComparison(
             semester=semester,
             gpa=calculate_gpa(semester_marks, scale_rows, strict=False),
@@ -554,10 +545,7 @@ def get_semester_comparison(
             grade_distribution=_grade_distribution(semester_marks, scale_rows),
         ))
 
-    total_credits = sum(
-        (m.credit_hours or 0.0) for m in marks
-        if not is_excluded_grade(getattr(m, "letter_grade", None))
-    )
+    total_credits = completed_credit_hours(marks, scale_rows)
 
     return GpaHistoryComparisonResponse(
         semesters=semesters,
@@ -594,10 +582,7 @@ def export_academic_record(
     marks.sort(key=lambda m: (m.semester or "", m.course_name or ""))
 
     cgpa = calculate_cgpa(marks, scale_rows, strict=False)
-    total_credits = sum(
-        (m.credit_hours or 0.0) for m in marks
-        if not is_excluded_grade(getattr(m, "letter_grade", None))
-    )
+    total_credits = completed_credit_hours(marks, scale_rows)
 
     rows = [
         {

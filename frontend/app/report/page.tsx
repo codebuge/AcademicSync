@@ -10,7 +10,7 @@ import type { GpaHistoryComparison } from '@/types/academic-planning'
 interface ReportData {
   history: GpaHistoryComparison
   marks: Mark[]
-  /** Its totals leave out attempts that a retake replaced. */
+  /** Its totals leave out the lower attempts at a retaken course. */
   record: { full_name: string | null; cgpa: number; total_credit_hours: number; course_count: number }
 }
 
@@ -39,7 +39,6 @@ export default function ReportPage() {
 
   const confirmed = data?.marks.filter((m) => m.status === 'verified' || m.status === 'locked') ?? []
   const left = (data?.marks.length ?? 0) - confirmed.length
-  const retaken = new Set(confirmed.map((m) => m.retake_of_mark_id))
 
   return (
     <div className="min-h-screen bg-slate-200 text-slate-900 sm:p-8 print:bg-white print:p-0">
@@ -112,7 +111,7 @@ export default function ReportPage() {
                       {confirmed.filter((m) => m.semester === s.semester).map((m) => (
                         <tr key={m.id} className={row}>
                           <td className={`${cell} break-words`}>
-                            <bdi>{m.course_name}</bdi>{retaken.has(m.id) && <span className="text-slate-600"> (retaken later)</span>}
+                            <bdi>{m.course_name}</bdi>{m.replaced && <span className="text-slate-600"> (not counted, another attempt is used)</span>}
                           </td>
                           <td className={number}>{m.credit_hours}</td><td className={number}>{m.score}%</td>
                           <td className={`${number} font-semibold`}>{m.letter_grade ?? '–'}</td>
@@ -124,7 +123,7 @@ export default function ReportPage() {
               ))}
 
               <p className="mt-10 break-inside-avoid text-xs text-slate-600">
-                {data.record.course_count < confirmed.length && 'The CGPA and credit hours at the top count a retaken course once. '}
+                {data.record.course_count < confirmed.length && 'The CGPA and credit hours at the top count only the highest score of a retaken course. '}
                 Made with AcademicSync from grades the student entered or uploaded. This is not an official transcript.
               </p>
             </>

@@ -32,14 +32,6 @@ export function MarksTable({ marks, onDeleteMark, onSetRetake }: MarksTableProps
 
   const byId = useMemo(() => new Map(marks.map((m) => [m.id, m])), [marks])
 
-  // Attempts that a later retake supersedes. Under the default `replace`
-  // policy these no longer count toward CGPA, so the row is dimmed and
-  // labelled rather than silently looking like it still counts.
-  const supersededIds = useMemo(
-    () => new Set(marks.map((m) => m.retake_of_mark_id).filter(Boolean) as string[]),
-    [marks],
-  )
-
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
       setSortDir(d => d === 'asc' ? 'desc' : 'asc')
@@ -98,7 +90,7 @@ export function MarksTable({ marks, onDeleteMark, onSetRetake }: MarksTableProps
           <tbody>
             {sorted.map((mark, i) => {
               const scoreColor = mark.score >= 80 ? '#2dd4bf' : mark.score >= 60 ? '#fbbf24' : '#f87171'
-              const superseded = supersededIds.has(mark.id)
+              const superseded = mark.replaced
               const original = mark.retake_of_mark_id ? byId.get(mark.retake_of_mark_id) : undefined
               return (
                 <tr key={mark.id}
@@ -109,7 +101,7 @@ export function MarksTable({ marks, onDeleteMark, onSetRetake }: MarksTableProps
                     <p className="text-xs capitalize text-slate-400">
                       {mark.source}
                       {superseded && (
-                        <span className="ml-1.5 text-amber-400">· replaced by a retake</span>
+                        <span className="ml-1.5 normal-case text-amber-400">· not counted, another attempt is used</span>
                       )}
                     </p>
                   </td>
@@ -173,7 +165,7 @@ export function MarksTable({ marks, onDeleteMark, onSetRetake }: MarksTableProps
       <div className="block md:hidden space-y-3">
         {sorted.map((mark) => {
           const scoreColor = mark.score >= 80 ? '#2dd4bf' : mark.score >= 60 ? '#fbbf24' : '#f87171'
-          const superseded = supersededIds.has(mark.id)
+          const superseded = mark.replaced
           return (
             <div key={mark.id}
               className={`glass-panel rounded-xl p-4 border ${superseded ? 'opacity-50' : ''}`}
@@ -183,7 +175,7 @@ export function MarksTable({ marks, onDeleteMark, onSetRetake }: MarksTableProps
                   <p className="font-semibold text-sm text-white truncate max-w-[180px]">{mark.course_name}</p>
                   <p className="text-xs text-slate-400">{mark.semester} · {mark.credit_hours} cr</p>
                   {superseded && (
-                    <p className="text-[11px] text-amber-400 mt-0.5">Replaced by a retake</p>
+                    <p className="text-[11px] text-amber-400 mt-0.5">Not counted, another attempt is used</p>
                   )}
                 </div>
                 <div className="flex items-center gap-2">

@@ -31,6 +31,8 @@ export interface Mark {
   source: 'manual' | 'ocr_extracted' | 'transcript';
   /** The earlier attempt this mark retakes, if any. */
   retake_of_mark_id?: string | null;
+  /** True when another attempt at this course counts instead. */
+  replaced?: boolean;
   created_at: string;
   updated_at: string;
 }

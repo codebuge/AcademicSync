@@ -65,7 +65,7 @@ Create a `.env` file inside `backend/` from `.env.example`:
 ```ini
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your-supabase-service-role-key
-SUPABASE_JWT_SECRET=your-supabase-jwt-secret
+SUPABASE_JWT_SECRET=local-runs-only-ignored-when-SUPABASE_URL-is-set
 DATABASE_URL=postgresql://postgres:password@db.your-project.supabase.co:5432/postgres
 GOOGLE_VISION_API_KEY=your-google-cloud-vision-api-key
 REDIS_URL=redis://localhost:6379
@@ -251,11 +251,13 @@ infrastructure this repository does not have. Three deliberate deviations:
 | **#4 Course retake tracker** | `Mark.retake_of_mark_id`, `calculations.resolve_retakes()`, retake column on the marks table. |
 | **#8 Goal-setting + milestones** | `goal_advisor.py`, `academic_goals`, `/goals` page. Table is `academic_goals` (per `design.md`), not `gpa_goals`. |
 
-**Retake policy** (`RETAKE_POLICY`, default `replace`):
+**Retake policy** (`RETAKE_POLICY`, default `best_of`):
 
+- `best_of` — every linked attempt at the course is compared and the highest score counts. An excluded code (`I`/`P`/`NP`/`W`) never wins, so withdrawing from a retake can't erase a grade you already earned.
 - `replace` — the newer attempt supersedes the original, even if it scored lower.
-- `best_of` — the highest-scoring attempt counts. An excluded code (`I`/`P`/`NP`/`W`) never wins, so withdrawing from a retake can't erase a grade you already earned.
 - `all` — every attempt counts.
+
+Only confirmed marks take part, so an unconfirmed retake changes nothing yet.
 
 Resolution happens inside `calculate_gpa()`, so every GPA/CGPA path inherits it.
 It only supersedes attempts present in the list it is given: a semester-GPA call

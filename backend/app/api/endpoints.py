@@ -2,9 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, File, Up
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
+import logging
 import uuid
 import time
 from datetime import datetime
+import bcrypt
 from jose import jwt
 from email_validator import validate_email, EmailNotValidError
 
@@ -17,8 +19,9 @@ from app.services.calculations import (
     calculate_gpa_from_courses, get_course_breakdown,
     calculate_public_gpa, calculate_private_gpa, calculate_private_cgpa,
     compute_course_impact, UnknownGradeError, DEFAULT_SCALE,
-    is_excluded_grade, score_to_letter, order_semesters
+    is_excluded_grade, score_to_letter, order_semesters, resolve_retakes
 )
+from app.services.goal_advisor import completed_credit_hours, eligible_marks
 from app.services.semester_guard import SemesterGuard, SemesterGuardBlocked
 from app.services.pdf_parser import parse_transcript_pdf, map_grade_to_score, courses_match
 from app.services.ocr import perform_ocr, parse_grading_scale_table, check_rate_limit
@@ -40,6 +43,7 @@ try:
 except Exception as e:
     print(f"Supabase client initialization failed: {e}")
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -207,7 +211,8 @@ def public_gpa_calculator(payload: PublicGpaRequest, request: Request):
 
 # --- AUTH ENDPOINTS ---
 
-MOCK_USER_PASSWORDS = {}
+# Only used when Supabase is not configured (local tests). bcrypt hashes, never passwords.
+LOCAL_PASSWORD_HASHES = {}
 TRANSCRIPT_DIFFS = {}
 
 @router.post("/auth/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
@@ -333,7 +338,8 @@ async def signup(
             
         db.commit()
         db.refresh(user)
-        MOCK_USER_PASSWORDS[email] = password
+        if not supabase_client:
+            LOCAL_PASSWORD_HASHES[email] = bcrypt.hashpw(password.encode()[:72], bcrypt.gensalt())
         return user
     except Exception as e:
         db.rollback()
@@ -343,9 +349,10 @@ async def signup(
                 supabase_client.auth.admin.delete_user(user_id)
             except:
                 pass
+        logger.error("Saving a new account failed: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Database synchronization failed: {str(e)}"
+            detail="Could not save your account. Please try again."
         )
 
 
@@ -386,12 +393,8 @@ def login(
     else:
         # Local fallback for tests when Supabase is not configured
         user = db.query(User).filter(User.email == username).first()
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid credentials"
-            )
-        if password == "wrongpassword" or (username in MOCK_USER_PASSWORDS and MOCK_USER_PASSWORDS[username] != password):
+        stored = LOCAL_PASSWORD_HASHES.get(username)
+        if not user or not stored or not bcrypt.checkpw(password.encode()[:72], stored):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid credentials"
@@ -646,12 +649,14 @@ def get_marks(
     """
     Retrieve marks for the authenticated student.
     """
-    query = db.query(Mark).filter(Mark.student_id == current_user.id)
+    marks = db.query(Mark).filter(Mark.student_id == current_user.id).all()
+    scale_rows = db.query(GradingScaleRow).filter(GradingScaleRow.user_id == current_user.id).all()
 
-    if semester:
-        query = query.filter(Mark.semester == semester)
+    counted = {m.id for m in resolve_retakes(marks, scale_rows, settings.RETAKE_POLICY)}
+    for m in marks:
+        m.replaced = m.id not in counted
 
-    return query.all()
+    return [m for m in marks if not semester or m.semester == semester]
 
 
 @router.patch("/marks/{mark_id}", response_model=MarkResponse)
@@ -969,9 +974,10 @@ def upload_and_parse_transcript(
         db.rollback()
         transcript.parse_status = "failed"
         db.commit()
+        logger.error("Transcript processing failed: %s", e)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Transcript processing failed: {str(e)}"
+            detail="Could not read this transcript. Please check the file and try again."
         )
 
 
@@ -1115,7 +1121,7 @@ def get_user_cgpa(
     
     cgpa = calculate_private_cgpa(all_marks, scale_rows)
     verified_marks = [m for m in all_marks if m.status.lower() == "verified"]
-    total_verified_credits = sum(m.credit_hours for m in verified_marks)
+    total_verified_credits = completed_credit_hours(eligible_marks(db, current_user.id), scale_rows)
     
     unique_semesters = len({m.semester for m in verified_marks})
     
@@ -1176,8 +1182,7 @@ def get_analysis(
     # Calculate projection if parameters supplied
     projection = None
     if target is not None and remaining is not None:
-        verified_marks = [m for m in all_marks if m.status.lower() == "verified"]
-        completed_credits = sum(m.credit_hours for m in verified_marks)
+        completed_credits = completed_credit_hours(eligible_marks(db, current_user.id), scale_rows)
         proj_res = get_cgpa_projection(
             target_cgpa=target,
             remaining_semesters=remaining,

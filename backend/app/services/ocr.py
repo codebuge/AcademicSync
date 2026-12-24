@@ -160,7 +160,7 @@ def _call_vision_api_key(image_bytes: bytes, api_key: str) -> Dict[str, Any]:
     Calls Google Cloud Vision API using a plain API key (REST endpoint).
     Returns the response containing fullTextAnnotation and textAnnotations.
     """
-    url = f"https://vision.googleapis.com/v1/images:annotate?key={api_key}"
+    url = "https://vision.googleapis.com/v1/images:annotate"
     encoded_image = base64.b64encode(image_bytes).decode("utf-8")
     
     payload = {
@@ -172,7 +172,8 @@ def _call_vision_api_key(image_bytes: bytes, api_key: str) -> Dict[str, Any]:
         ]
     }
     
-    response = httpx.post(url, json=payload, timeout=30.0)
+    # In a header, not the URL: httpx errors print the URL, which would log the key.
+    response = httpx.post(url, json=payload, headers={"X-goog-api-key": api_key}, timeout=30.0)
     response.raise_for_status()
     
     result = response.json()

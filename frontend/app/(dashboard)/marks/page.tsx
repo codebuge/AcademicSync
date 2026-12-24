@@ -122,6 +122,7 @@ export default function MarksPage() {
       })
       if (res.ok) {
         setMarks(prev => prev.filter(m => m.id !== markId))
+        fetchMarks() // another attempt may count now
         setSuccessMsg('Mark deleted successfully')
         setTimeout(() => setSuccessMsg(null), 3000)
       } else {
@@ -174,6 +175,7 @@ export default function MarksPage() {
       if (res.ok) {
         const updated = await res.json()
         setMarks(prev => prev.map(m => (m.id === markId ? updated : m)))
+        await fetchMarks() // which attempt counts may have changed
         setSuccessMsg(retakeOfMarkId ? 'Retake linked — CGPA updated' : 'Retake link removed')
         setTimeout(() => setSuccessMsg(null), 3000)
       } else {
@@ -250,7 +252,7 @@ export default function MarksPage() {
 
   // Calculate quick stats
   const semesterMarks = marks.filter(m => m.semester === `Semester ${user?.current_semester ?? 1}`)
-  const totalCredits = marks.reduce((acc, m) => acc + m.credit_hours, 0)
+  const totalCredits = marks.filter(m => !m.replaced).reduce((acc, m) => acc + m.credit_hours, 0)
   const currentSemesterCredits = semesterMarks.reduce((acc, m) => acc + m.credit_hours, 0)
 
   return (
