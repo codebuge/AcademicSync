@@ -1,4 +1,5 @@
-from typing import List, Optional, Any
+import re
+from typing import List, Optional, Any, TypedDict
 
 # GPA-eligible mark statuses. `verified` marks are still inside an open
 # semester; `locked` marks belong to a semester that SemesterGuard has
@@ -7,6 +8,70 @@ from typing import List, Optional, Any
 GPA_ELIGIBLE_STATUSES = ("verified", "locked")
 
 DEFAULT_CREDITS_PER_SEMESTER = 15.0
+
+# Grade codes that are recorded on a transcript but are intentionally
+# excluded from GPA: Incomplete, Pass, No-Pass, Withdrawn, Frozen.
+# A course carrying one of these has no grade points — it must never be
+# substituted with a fabricated score (the old pdf_parser bug) nor treated
+# as an F.
+EXCLUDED_GRADE_CODES = frozenset({"I", "P", "NP", "W", "FRZ", "FREEZE"})
+
+# Canonical letter -> grade points map. This is the SINGLE source of truth
+# for letter-grade scoring; pdf_parser imports it rather than keeping its
+# own copy, so the two can no longer drift apart.
+GRADE_TO_POINTS = {
+    "A+": 4.0, "A": 4.0, "A-": 3.7,
+    "B+": 3.3, "B": 3.0, "B-": 2.7,
+    "C+": 2.3, "C": 2.0, "C-": 1.7,
+    "D+": 1.3, "D": 1.0, "D-": 0.7,
+    "F": 0.0,
+}
+
+# Scale used until a student saves their own: (letter, minimum percent, points),
+# best grade first. Covers 0-100 fully.
+DEFAULT_SCALE = (
+    ("A", 91, 4.0), ("A-", 80, 3.66),
+    ("B+", 75, 3.3), ("B", 71, 3.0), ("B-", 68, 2.66),
+    ("C+", 64, 2.33), ("C", 61, 2.0), ("C-", 58, 1.66),
+    ("D+", 54, 1.33), ("D", 50, 1.0),
+    ("F", 0, 0.0),
+)
+
+
+_SEASONS = (("winter", 1), ("spring", 2), ("summer", 3), ("fall", 4), ("autumn", 4))
+
+
+def semester_key(label: str):
+    """("dated", ...) for "Fall 2025", ("numbered", ...) for "Semester 3", else None."""
+    text = (label or "").lower()
+    year = re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text)
+    season = next((rank for name, rank in _SEASONS if name in text), 0)
+    if year:
+        rest = text[:year.start()] + " " + text[year.end():]
+        return "dated", (int(year.group()), season, *map(int, re.findall(r"\d+", rest)))
+    numbers = tuple(map(int, re.findall(r"\d+", text)))
+    return ("numbered", (*numbers, season)) if numbers else None
+
+
+def order_semesters(rows: List[Any]) -> List[str]:
+    """
+    Distinct semester labels of marks (or any rows with a semester), oldest first.
+
+    Labels are free text. When they are not all of one readable kind, nothing
+    says how "Semester 2" and "Fall 2025" relate, so the order falls back to
+    when each semester was first entered.
+    """
+    first_added = {}
+    for r in rows:
+        created = getattr(r, "created_at", None)
+        seen = first_added.get(r.semester)
+        if r.semester not in first_added or (created is not None and (seen is None or created < seen)):
+            first_added[r.semester] = created
+
+    keys = {label: semester_key(label) for label in first_added}
+    if len({key and key[0] for key in keys.values()}) == 1 and None not in keys.values():
+        return sorted(keys, key=lambda label: (keys[label], label))
+    return sorted(first_added, key=lambda label: (first_added[label] is None, first_added[label] or 0, label))
 
 
 class ScoreOutOfRangeError(ValueError):
@@ -25,6 +90,96 @@ class ScoreOutOfRangeError(ValueError):
         super().__init__(f"Score {score} does not match any row in the grading scale")
 
 
+class UnknownGradeError(ValueError):
+    """
+    Raised when a letter grade maps to neither a scale row, the canonical
+    GRADE_TO_POINTS map, nor the excluded-code set.
+
+    Mirrors ScoreOutOfRangeError: a genuinely unrecognised grade is a data
+    problem and must be surfaced, never silently converted into a made-up
+    score (the pre-existing `return 70.0` fallback) or a 0.0 that reads to
+    the student as an F they never received.
+    """
+
+    def __init__(self, grade: str):
+        self.grade = grade
+        super().__init__(f"Grade '{grade}' is not recognised by this grading scale")
+
+
+def is_excluded_grade(letter_grade: Optional[str]) -> bool:
+    """
+    True if a letter grade is one of the codes excluded from GPA
+    (I/P/NP/W/FRZ). None/empty is NOT excluded — a mark with no letter grade
+    is scored from its numeric score as usual.
+    """
+    if not letter_grade:
+        return False
+    return letter_grade.strip().upper() in EXCLUDED_GRADE_CODES
+
+
+def letter_to_grade_points(
+    letter_grade: str,
+    scale_rows: List[Any] = None,
+) -> Optional[float]:
+    """
+    Converts a letter grade to grade points, preferring the student's own
+    grading scale over the canonical default map.
+
+    Returns:
+        - A float if the grade carries grade points.
+        - None ONLY if the grade is an intentionally excluded code
+          (I/P/NP/W/FRZ), or matches a scale row whose gpa_points is None
+          by design.
+
+    Raises:
+        UnknownGradeError: if the grade is recognised by neither the scale
+          nor GRADE_TO_POINTS. Never fabricates a substitute value.
+    """
+    if letter_grade is None:
+        raise UnknownGradeError("")
+
+    grade = letter_grade.strip().upper()
+    if not grade:
+        raise UnknownGradeError("")
+
+    if grade in EXCLUDED_GRADE_CODES:
+        return None
+
+    for row in scale_rows or []:
+        if (row.letter_grade or "").strip().upper() == grade:
+            # gpa_points None here means this row is excluded by design.
+            return row.gpa_points
+
+    if grade in GRADE_TO_POINTS:
+        return GRADE_TO_POINTS[grade]
+
+    raise UnknownGradeError(letter_grade)
+
+
+def match_scale_row(score: float, scale_rows: List[Any]) -> Any:
+    """
+    The scale row a score falls in: the highest minimum the score reaches.
+
+    Maximums are ignored on purpose. Scales are printed as "90-92" and
+    "93-100", so checking the maximum left 92.5 in no row at all.
+    """
+    reached = [
+        row for row in scale_rows
+        if row.min_percent is not None and score >= row.min_percent
+    ]
+    if not reached:
+        raise ScoreOutOfRangeError(score)
+    return max(reached, key=lambda r: r.min_percent)
+
+
+def score_to_letter(score: float, scale_rows: List[Any]) -> str:
+    """The letter for a score on the student's scale, or on the default one."""
+    try:
+        return match_scale_row(score, scale_rows).letter_grade
+    except ScoreOutOfRangeError:
+        return score_to_letter_grade_default(score)
+
+
 def score_to_gpa(score: float, scale_rows: List[Any]) -> Optional[float]:
     """
     Finds the GPA points for a given score based on the user's grading scale.
@@ -36,41 +191,16 @@ def score_to_gpa(score: float, scale_rows: List[Any]) -> Optional[float]:
           Incomplete/Withdrawn/Freeze band).
 
     Raises:
-        ScoreOutOfRangeError: if the score matches no row at all. This is a
+        ScoreOutOfRangeError: if the score is below every row. This is a
           data/config problem, not an exclusion, and must not be silently
           swallowed as a None.
     """
     if not scale_rows:
-        # Fallback to standard 4.0 scale if no rows are present.
-        # This fallback scale covers 0-100 fully, so it never raises.
-        if score >= 91: return 4.0
-        elif score >= 80: return 3.66
-        elif score >= 75: return 3.3
-        elif score >= 71: return 3.0
-        elif score >= 68: return 2.66
-        elif score >= 64: return 2.33
-        elif score >= 61: return 2.0
-        elif score >= 58: return 1.66
-        elif score >= 54: return 1.33
-        elif score >= 50: return 1.0
-        else: return 0.0
+        return next((pts for _, low, pts in DEFAULT_SCALE if score >= low), 0.0)
 
-    matching_rows = [
-        row for row in scale_rows
-        if row.min_percent is not None
-        and score >= row.min_percent
-        and (row.max_percent is None or score <= row.max_percent)
-    ]
-    if not matching_rows:
-        # No row covers this score at all — that's a data/config issue,
-        # not an intentional exclusion. Never return None here.
-        raise ScoreOutOfRangeError(score)
-
-    # Return the row with the highest min_percent threshold
-    best_row = max(matching_rows, key=lambda r: r.min_percent)
-    # If gpa_points is None here, it's because THIS row was matched and is
-    # explicitly marked as excluded (e.g. Incomplete/Withdrawn/Freeze band).
-    return best_row.gpa_points
+    # gpa_points None here means the matched row is excluded by design
+    # (e.g. an Incomplete/Withdrawn/Freeze band).
+    return match_scale_row(score, scale_rows).gpa_points
 
 
 def calculate_private_gpa(
@@ -105,6 +235,7 @@ def calculate_gpa(
     marks: List[Any],
     scale_rows: List[Any] = None,
     strict: bool = True,
+    retake_policy: Optional[str] = None,
 ) -> float:
     """
     Calculate GPA for a single semester.
@@ -115,15 +246,35 @@ def calculate_gpa(
 
     Excludes marks whose grade is intentionally excluded from GPA
     (Incomplete/Withdrawn/Freeze), signaled by score_to_gpa returning None.
+
+    Retaken courses are resolved first, per `retake_policy` (defaults to
+    settings.RETAKE_POLICY). Applying it here means every GPA/CGPA path
+    inherits it, since they all route through this function.
     """
     if scale_rows is None:
         scale_rows = []
+
+    if retake_policy is None:
+        try:
+            from app.core.config import settings
+            retake_policy = settings.RETAKE_POLICY
+        except Exception:
+            retake_policy = "replace"
+
+    marks = resolve_retakes(marks, scale_rows, retake_policy)
 
     eligible_marks = []
     for m in marks:
         # Support both 'status' and old 'verification_status' fields
         status_val = getattr(m, "status", None) or getattr(m, "verification_status", None) or ""
         if status_val.lower() not in GPA_ELIGIBLE_STATUSES:
+            continue
+
+        # An I/P/NP/W/FRZ mark carries no grade points no matter what
+        # numeric score got stored alongside it. Guarding here (rather than
+        # at each ingestion path) means transcript, OCR and manual entry are
+        # all covered by one check.
+        if is_excluded_grade(getattr(m, "letter_grade", None)):
             continue
 
         try:
@@ -148,13 +299,20 @@ def calculate_gpa(
     return round(total_points / total_credits, 2)
 
 
-def calculate_cgpa(all_marks: List[Any], scale_rows: List[Any] = None, strict: bool = True) -> float:
+def calculate_cgpa(
+    all_marks: List[Any],
+    scale_rows: List[Any] = None,
+    strict: bool = True,
+    retake_policy: Optional[str] = None,
+) -> float:
     """
     Calculate CGPA across all semesters.
     Includes 'verified' AND 'locked' marks. Excludes intentionally-excluded
-    grade types (Incomplete/Withdrawn/Freeze).
+    grade types (Incomplete/Withdrawn/Freeze) and attempts superseded by a
+    retake — CGPA is the scope where both attempts of a retaken course are
+    visible, so the replacement policy actually bites here.
     """
-    return calculate_gpa(all_marks, scale_rows, strict=strict)
+    return calculate_gpa(all_marks, scale_rows, strict=strict, retake_policy=retake_policy)
 
 
 def get_cgpa_projection(
@@ -187,12 +345,7 @@ def get_cgpa_projection(
     if remaining_credits is None:
         remaining_credits = remaining_semesters * credits_per_semester
 
-    # Determine max GPA points from scale_rows (default to 4.0 if not available)
-    max_gpa = 4.0
-    if scale_rows:
-        valid_points = [r.gpa_points for r in scale_rows if r.gpa_points is not None]
-        if valid_points:
-            max_gpa = max(valid_points)
+    max_gpa = _max_grade_points(scale_rows)
 
     # No remaining credits to earn (e.g. graduating, or no more courses
     # planned) — achievability is just "did you already hit the target?"
@@ -229,17 +382,7 @@ def get_cgpa_projection(
 
 
 def score_to_letter_grade_default(score: float) -> str:
-    if score >= 91: return "A"
-    elif score >= 80: return "A-"
-    elif score >= 75: return "B+"
-    elif score >= 71: return "B"
-    elif score >= 68: return "B-"
-    elif score >= 64: return "C+"
-    elif score >= 61: return "C"
-    elif score >= 58: return "C-"
-    elif score >= 54: return "D+"
-    elif score >= 50: return "D"
-    else: return "F"
+    return next((letter for letter, low, _ in DEFAULT_SCALE if score >= low), "F")
 
 
 def _score_to_gpa_for_scale(score: float, grading_scale: str, scale_rows: List[Any]) -> Optional[float]:
@@ -396,3 +539,188 @@ def get_course_breakdown(
             "grade_points": gp,
         })
     return breakdown
+
+def _max_grade_points(scale_rows: List[Any] = None) -> float:
+    """
+    The highest grade points attainable on this student's scale. Falls back
+    to 4.0 when no scale is configured. Shared by projection and impact so
+    a 5.0-scale student isn't measured against a 4.0 ceiling in one place
+    and a 5.0 ceiling in another.
+    """
+    if scale_rows:
+        valid_points = [r.gpa_points for r in scale_rows if r.gpa_points is not None]
+        if valid_points:
+            return max(valid_points)
+    return 4.0
+
+
+class CourseImpact(TypedDict):
+    course_id: str
+    course_name: str
+    semester: str
+    credit_hours: float
+    grade_points: float
+    letter_grade: str
+    impact_score: float
+    rationale: str
+
+
+def compute_course_impact(
+    marks: List[Any],
+    scale_rows: List[Any] = None,
+    strict: bool = False,
+) -> List[CourseImpact]:
+    """
+    Ranks GPA-eligible courses by how much each one costs the student's CGPA.
+
+        impact_score = credit_hours * (max_gpa - grade_points) / total_credit_hours
+
+    These sum to exactly (max_gpa - CGPA), so an impact_score reads directly
+    as "this course costs you this many CGPA points versus a perfect record",
+    and is also exactly the CGPA gain from lifting that course to the top
+    grade. Pure function, no side effects.
+
+    Exclusions (each one tested):
+      - marks not in verified/locked status — draft/pending never counted.
+      - I/P/NP/W/FRZ grade codes — no grade points to contribute.
+      - scores matching a scale row that is excluded by design.
+      - out-of-range scores, skipped unless strict=True (then they raise).
+
+    Returns highest-impact (most GPA cost) first. Empty list when no
+    eligible marks exist — never a divide-by-zero.
+    """
+    max_gpa = _max_grade_points(scale_rows)
+
+    # A superseded attempt no longer affects the CGPA, so it must not appear
+    # in the impact ranking either — telling a student to improve a grade
+    # that has already been replaced is advice about a number that isn't
+    # counted.
+    try:
+        from app.core.config import settings as _settings
+        marks = resolve_retakes(marks, scale_rows, _settings.RETAKE_POLICY)
+    except Exception:
+        marks = resolve_retakes(marks, scale_rows, "replace")
+
+    scored = []
+    for m in marks:
+        status_val = getattr(m, "status", None) or getattr(m, "verification_status", None) or ""
+        if status_val.lower() not in GPA_ELIGIBLE_STATUSES:
+            continue
+
+        letter = getattr(m, "letter_grade", None)
+        if is_excluded_grade(letter):
+            continue
+
+        try:
+            gp = score_to_gpa(m.score, scale_rows or [])
+        except ScoreOutOfRangeError:
+            if strict:
+                raise
+            continue
+
+        if gp is None:
+            continue
+
+        credits = getattr(m, "credit_hours", 0.0) or 0.0
+        if credits <= 0:
+            continue
+
+        scored.append((m, gp, credits, letter))
+
+    total_credits = sum(c for _, _, c, _ in scored)
+    if total_credits <= 0:
+        return []
+
+    impacts: List[CourseImpact] = []
+    for m, gp, credits, letter in scored:
+        impact = round(credits * (max_gpa - gp) / total_credits, 4)
+        display_grade = letter or score_to_letter_grade_default(m.score)
+        impacts.append(CourseImpact(
+            course_id=str(getattr(m, "id", "") or ""),
+            course_name=getattr(m, "course_name", "") or "",
+            semester=getattr(m, "semester", "") or "",
+            credit_hours=float(credits),
+            grade_points=float(gp),
+            letter_grade=display_grade,
+            impact_score=impact,
+            rationale=(
+                f"{credits:g} credit hours at {display_grade} "
+                f"costs you {impact:.2f} off your CGPA"
+            ),
+        ))
+
+    impacts.sort(key=lambda i: i["impact_score"], reverse=True)
+    return impacts
+
+
+VALID_RETAKE_POLICIES = ("replace", "best_of", "all")
+
+
+def resolve_retakes(
+    marks: List[Any],
+    scale_rows: List[Any] = None,
+    policy: str = "replace",
+) -> List[Any]:
+    """
+    Applies the institution's grade-replacement policy to a list of marks,
+    dropping attempts that a retake supersedes.
+
+    Policies:
+      replace  -> the newer attempt wins; every earlier attempt in the chain
+                  is dropped, even if the student did worse.
+      best_of  -> the attempt with the highest grade points wins; ties keep
+                  the newest. Excluded-grade attempts (I/P/NP/W) never win,
+                  since they carry no grade points.
+      all      -> nothing is dropped; every attempt counts (the behaviour
+                  before retakes existed).
+
+    Only supersedes attempts that are present in `marks`. A semester-GPA call
+    passes one semester's marks, so a retake sitting in a later semester
+    doesn't retroactively erase the original from that semester's own GPA —
+    it only affects CGPA, where both attempts are in scope.
+
+    Unknown policies fall back to "all" rather than silently dropping data.
+    Pure function; never mutates its input.
+    """
+    if policy not in VALID_RETAKE_POLICIES or policy == "all":
+        return list(marks)
+
+    by_id = {getattr(m, "id", None): m for m in marks}
+    superseded = set()
+
+    for m in marks:
+        original_id = getattr(m, "retake_of_mark_id", None)
+        if not original_id or original_id not in by_id:
+            continue
+
+        original = by_id[original_id]
+        if policy == "replace":
+            superseded.add(original_id)
+            continue
+
+        # best_of: keep whichever attempt scores higher.
+        def points_of(mark):
+            if is_excluded_grade(getattr(mark, "letter_grade", None)):
+                return None
+            try:
+                return score_to_gpa(mark.score, scale_rows or [])
+            except ScoreOutOfRangeError:
+                return None
+
+        new_points = points_of(m)
+        old_points = points_of(original)
+
+        if new_points is None and old_points is None:
+            continue
+        if old_points is None:
+            superseded.add(original_id)
+        elif new_points is None:
+            superseded.add(getattr(m, "id", None))
+        elif new_points >= old_points:
+            superseded.add(original_id)
+        else:
+            superseded.add(getattr(m, "id", None))
+
+    if not superseded:
+        return list(marks)
+    return [m for m in marks if getattr(m, "id", None) not in superseded]

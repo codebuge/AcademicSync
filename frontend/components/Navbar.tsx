@@ -2,7 +2,13 @@
 
 import { useState } from 'react'
 import Link from 'next/link'
-import { GraduationCap, Sparkles, X, Menu } from 'lucide-react'
+import { Sparkles, X, Menu } from 'lucide-react'
+import { Logo } from '@/components/Logo'
+
+const LINKS = [
+  { label: 'Features', href: '/#features' },
+  { label: 'How it works', href: '/#how-it-works' },
+]
 
 export function Navbar() {
   const [open, setOpen] = useState(false)
@@ -12,20 +18,18 @@ export function Navbar() {
       <nav className="fixed top-0 inset-x-0 z-40 bg-[#131a26]/90 backdrop-blur-md border-b border-slate-800/80">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           {/* Logo */}
-          <Link href="/" className="flex items-center gap-2.5 shrink-0 group">
-            <div className="w-10 h-10 neo-card-sm flex items-center justify-center text-emerald-400 group-hover:scale-105 transition-transform">
-              <GraduationCap size={20} />
-            </div>
+          <Link href="/" className="flex items-center gap-2.5 shrink-0">
+            <Logo size={32} />
             <span className="font-bold text-lg text-white tracking-tight">Academic<span className="text-emerald-400">Sync</span></span>
           </Link>
 
           {/* Desktop center links */}
           <div className="hidden md:flex items-center gap-2">
-            {['Features', 'Methodology', 'Support'].map(l => (
-              <a key={l} href={`#${l.toLowerCase()}`}
+            {LINKS.map(({ label, href }) => (
+              <Link key={href} href={href}
                 className="px-4 py-2 text-sm font-medium text-slate-300 hover:text-emerald-400 hover:bg-slate-800/40 rounded-xl transition-all">
-                {l}
-              </a>
+                {label}
+              </Link>
             ))}
           </div>
 
@@ -66,11 +70,11 @@ export function Navbar() {
               </button>
             </div>
             <nav className="flex flex-col gap-3 flex-1">
-              {['Features', 'Methodology', 'Support'].map(l => (
-                <a key={l} href={`#${l.toLowerCase()}`} onClick={() => setOpen(false)}
+              {LINKS.map(({ label, href }) => (
+                <Link key={href} href={href} onClick={() => setOpen(false)}
                   className="px-4 py-3 neo-card-sm text-sm font-medium text-slate-200 hover:text-emerald-400">
-                  {l}
-                </a>
+                  {label}
+                </Link>
               ))}
               <div className="mt-auto flex flex-col gap-3 pt-6 border-t border-slate-800">
                 <Link href="/login" onClick={() => setOpen(false)}

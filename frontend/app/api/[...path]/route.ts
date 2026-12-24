@@ -96,7 +96,8 @@ async function proxyRequest(request: NextRequest) {
     const responseBody = await backendResponse.arrayBuffer()
 
     // Build response with backend status and headers
-    const response = new NextResponse(responseBody, {
+    // A 204 must not carry a body, not even an empty one: the constructor throws.
+    const response = new NextResponse(backendResponse.status === 204 ? null : responseBody, {
       status: backendResponse.status,
       statusText: backendResponse.statusText,
     })

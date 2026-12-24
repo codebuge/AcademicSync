@@ -3,6 +3,8 @@
 import { useState, useEffect } from 'react'
 import { createClient } from '@/lib/supabase'
 import { useAppStore } from '@/store/useAppStore'
+import { EmailRemindersToggle } from '@/components/EmailRemindersToggle'
+import { GradingScaleEditor } from '@/components/GradingScaleEditor'
 import { User, Lock, AlertCircle, CheckCircle, Loader2, ChevronRight, GraduationCap } from 'lucide-react'
 
 export default function SettingsPage() {
@@ -195,6 +197,10 @@ export default function SettingsPage() {
           </div>
         )}
       </div>
+
+      <GradingScaleEditor />
+
+      <EmailRemindersToggle />
 
       {/* ── Account Security ── */}
       <div className="glass-panel rounded-2xl p-6 space-y-5">

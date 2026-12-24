@@ -4,7 +4,18 @@ export interface User {
   full_name: string | null;
   role: 'student' | 'teacher' | 'admin';
   current_semester: number;
+  email_reminders: boolean;
   created_at: string;
+}
+
+/** GET /api/users/me/semester */
+export interface SemesterStatus {
+  current_semester: number;
+  label: string;
+  graded_count: number;
+  missing: string[];
+  ready: boolean;
+  reason: string | null;
 }
 
 export interface Mark {
@@ -18,6 +29,8 @@ export interface Mark {
   letter_grade: string | null;
   status: 'draft' | 'pending_verification' | 'verified' | 'locked';
   source: 'manual' | 'ocr_extracted' | 'transcript';
+  /** The earlier attempt this mark retakes, if any. */
+  retake_of_mark_id?: string | null;
   created_at: string;
   updated_at: string;
 }

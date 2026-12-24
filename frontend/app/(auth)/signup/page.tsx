@@ -1,15 +1,13 @@
 'use client'
 
-import { useState, useRef, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { 
-  UserPlus, Loader2, TriangleAlert, XCircle, 
-  Image as ImageIcon, Sparkles, X, ArrowRight, Info 
-} from 'lucide-react'
+import { ImageIcon, Info, X } from 'lucide-react'
+import { AuthField, AuthHeader, AuthMessage, AuthSubmit, authControlClass } from '@/components/AuthForm'
 
 const signupSchema = z.object({
   email: z.string().email('Please enter a valid email'),
@@ -26,10 +24,10 @@ export default function SignupPage() {
   const [isLoading, setIsLoading] = useState(false)
   const [ocrError, setOcrError] = useState<OCRError>(null)
   const [authError, setAuthError] = useState<string | null>(null)
+  const [fileMissing, setFileMissing] = useState(false)
   const [gradingFile, setGradingFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
   const [isDragging, setIsDragging] = useState(false)
-  const fileRef = useRef<HTMLInputElement>(null)
   const [hasDraft, setHasDraft] = useState(false)
 
   useEffect(() => {
@@ -57,6 +55,7 @@ export default function SignupPage() {
 
   const handleFileChange = (file: File) => {
     setGradingFile(file)
+    setFileMissing(false)
     setOcrError(null)
     const reader = new FileReader()
     reader.onloadend = () => setPreview(reader.result as string)
@@ -65,7 +64,7 @@ export default function SignupPage() {
 
   const onSubmit = async (data: SignupForm) => {
     if (!gradingFile) {
-      setAuthError('Please upload your grading scale screenshot.')
+      setFileMissing(true)
       return
     }
     setIsLoading(true)
@@ -87,7 +86,7 @@ export default function SignupPage() {
         if (code === 'GRADING_SCALE_LOW_CONFIDENCE' || code === 'GRADING_SCALE_MALFORMED') {
           setOcrError(code)
         } else {
-          setAuthError(body.detail || 'Signup failed. Please try again.')
+          setAuthError(typeof body.detail === 'string' ? body.detail : 'Signup failed. Please check your details and try again.')
         }
         return
       }
@@ -99,218 +98,85 @@ export default function SignupPage() {
     }
   }
 
+  const scaleError = fileMissing ? 'Add a photo or screenshot of your grading scale.'
+    : ocrError === 'GRADING_SCALE_LOW_CONFIDENCE' ? 'That image is too blurry to read. Use good light and hold the camera straight, then choose another.'
+    : ocrError === 'GRADING_SCALE_MALFORMED' ? 'We could not find a grading table in that image. Choose one that shows percentages, letter grades and points.'
+    : null
+
   return (
     <>
-      <header className="text-center mb-6">
-        <h1 className="text-2xl font-bold text-white tracking-tight mb-1">Create your account</h1>
-        <p className="text-sm text-slate-400">Track your GPA and CGPA automatically</p>
-      </header>
+      <AuthHeader title="Create your account" text="Free, and set up in about a minute." />
 
-      {/* Dismissible Alert */}
       {hasDraft && (
-        <div className="neo-card-sm p-3.5 flex items-start gap-3 mb-5 text-amber-400 animate-slide-down">
-          <Info className="shrink-0 mt-0.5 text-amber-400" size={18} />
-          <p className="text-xs flex-1 text-slate-300">We saved your GPA calculation — sign up to keep it!</p>
-          <button 
-            type="button" 
-            onClick={handleDismissDraft} 
-            className="text-slate-400 hover:text-white p-1"
-          >
+        <div className="mb-6 flex items-start gap-3 rounded-xl border border-amber-400/40! bg-amber-400/10 p-3.5 text-sm text-amber-100">
+          <Info size={18} className="mt-px shrink-0" aria-hidden="true" />
+          <p className="flex-1">We saved your GPA calculation. Sign up to keep it.</p>
+          <button type="button" onClick={handleDismissDraft} aria-label="Discard saved calculation"
+            className="-m-1.5 p-1.5 text-amber-200 hover:text-white">
             <X size={16} />
           </button>
         </div>
       )}
+      {authError && <AuthMessage type="error">{authError}</AuthMessage>}
 
-      {authError && (
-        <div className="mb-5 p-3.5 neo-card-sm text-sm text-rose-400 animate-slide-down">
-          {authError}
+      <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-5">
+        <div className="grid gap-5 sm:grid-cols-[1fr_9.5rem]">
+          <AuthField {...register('full_name')} id="full_name" label="Full name" autoComplete="name" error={errors.full_name?.message} />
+          <div>
+            <label htmlFor="current_semester" className="mb-1.5 block text-sm font-medium text-slate-200">Current semester</label>
+            <select {...register('current_semester', { valueAsNumber: true })} id="current_semester" className={authControlClass}>
+              {Array.from({ length: 12 }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+            </select>
+          </div>
         </div>
-      )}
+        <AuthField {...register('email')} id="email" type="email" label="Email" autoComplete="email"
+          placeholder="you@university.edu" error={errors.email?.message} />
+        <AuthField {...register('password')} id="password" type="password" label="Password" autoComplete="new-password"
+          placeholder="At least 8 characters" error={errors.password?.message} />
 
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-        {/* Full Name */}
-        <div className="space-y-1">
-          <label className="text-xs font-semibold text-slate-300 uppercase tracking-wider block" htmlFor="full_name">
-            Full Name
-          </label>
-          <input
-            {...register('full_name')}
-            type="text"
-            id="full_name"
-            placeholder="John Doe"
-            className="w-full h-11 px-4 neo-input text-sm"
-          />
-          {errors.full_name && (
-            <p className="text-xs text-rose-400 mt-1">{errors.full_name.message}</p>
-          )}
-        </div>
-
-        {/* Email Address */}
-        <div className="space-y-1">
-          <label className="text-xs font-semibold text-slate-300 uppercase tracking-wider block" htmlFor="email">
-            Email Address
-          </label>
-          <input
-            {...register('email')}
-            type="email"
-            id="email"
-            placeholder="you@university.edu"
-            className="w-full h-11 px-4 neo-input text-sm"
-          />
-          {errors.email && (
-            <p className="text-xs text-rose-400 mt-1">{errors.email.message}</p>
-          )}
-        </div>
-
-        {/* Password */}
-        <div className="space-y-1">
-          <label className="text-xs font-semibold text-slate-300 uppercase tracking-wider block" htmlFor="password">
-            Password
-          </label>
-          <input
-            {...register('password')}
-            type="password"
-            id="password"
-            placeholder="••••••••"
-            className="w-full h-11 px-4 neo-input text-sm"
-          />
-          {errors.password && (
-            <p className="text-xs text-rose-400 mt-1">{errors.password.message}</p>
-          )}
-        </div>
-
-        {/* Divider */}
-        <div className="relative py-2 flex items-center">
-          <div className="flex-grow border-t border-slate-800"></div>
-          <span className="flex-shrink mx-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-            Grading Scale Setup
-          </span>
-          <div className="flex-grow border-t border-slate-800"></div>
-        </div>
-
-        {/* Verification Row */}
-        <div className="flex gap-3 items-end">
-          {/* Dropzone */}
-          <div 
+        <div>
+          <div className="mb-1.5 flex items-baseline justify-between text-sm">
+            <span id="scale-label" className="font-medium text-slate-200">Your university&apos;s grading scale</span>
+            <a href="/grading_scale_example.png" target="_blank" rel="noopener" className="text-emerald-400 hover:underline">See an example</a>
+          </div>
+          <label
             onDragOver={(e) => { e.preventDefault(); setIsDragging(true) }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={(e) => { e.preventDefault(); setIsDragging(false); const f = e.dataTransfer.files[0]; if (f) handleFileChange(f) }}
-            onClick={() => fileRef.current?.click()}
-            className={`flex-[2] h-24 neo-card-sm flex flex-col items-center justify-center cursor-pointer p-2 text-center group transition-all ${
-              isDragging ? 'border-emerald-500 bg-emerald-950/20' : 'hover:border-emerald-500/50'
+            className={`flex min-h-24 cursor-pointer items-center gap-4 rounded-xl border border-dashed p-3 transition-colors focus-within:border-emerald-400! focus-within:ring-2 focus-within:ring-emerald-400/30 ${
+              isDragging ? 'border-emerald-400! bg-emerald-400/10' : scaleError ? 'border-rose-400! bg-[#0f1622]' : 'border-slate-500! bg-[#0f1622] hover:border-slate-400!'
             }`}
           >
-            <input 
-              ref={fileRef} 
-              type="file" 
-              accept="image/png,image/jpeg,image/webp" 
-              className="hidden"
-              onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFileChange(f) }} 
-            />
+            <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only"
+              aria-labelledby="scale-label" aria-invalid={!!scaleError} aria-describedby={scaleError ? 'scale-error' : 'scale-help'}
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) handleFileChange(f)
+                e.target.value = '' // so choosing the same file again still counts
+              }} />
             {preview ? (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={preview} alt="Grading scale preview" className="w-full h-full object-cover rounded-lg" />
+              <img src={preview} alt="" className="h-[4.5rem] w-24 shrink-0 rounded-lg object-cover" />
             ) : (
-              <>
-                <ImageIcon size={20} className="text-slate-400 group-hover:text-emerald-400 transition-colors mb-1" />
-                <p className="text-xs text-slate-200 font-semibold">Upload scale photo</p>
-                <p className="text-[10px] text-slate-400 mt-0.5">PNG, JPG up to 5MB</p>
-              </>
+              <span className="flex h-[4.5rem] w-16 shrink-0 items-center justify-center text-emerald-400"><ImageIcon size={28} aria-hidden="true" /></span>
             )}
-          </div>
-
-          {/* Current Semester */}
-          <div className="flex-1 space-y-1">
-            <label className="text-xs font-semibold text-slate-300 block" htmlFor="current_semester">
-              Semester
-            </label>
-            <input
-              {...register('current_semester', { valueAsNumber: true })}
-              type="number"
-              id="current_semester"
-              min="1"
-              max="12"
-              className="w-full h-24 neo-input text-2xl font-bold text-center text-emerald-400"
-            />
-          </div>
+            <span className="min-w-0 text-sm">
+              <span className="block truncate font-medium text-white">{gradingFile ? gradingFile.name : 'Add a photo or screenshot'}</span>
+              <span id="scale-help" className="mt-0.5 block text-slate-400">
+                {gradingFile ? 'Click to choose a different image.' : 'We read your grade limits from it. PNG, JPG or WebP, up to 5 MB.'}
+              </span>
+            </span>
+          </label>
+          {scaleError && <p id="scale-error" role="alert" className="mt-1.5 text-sm text-rose-300">{scaleError}</p>}
         </div>
 
-        {gradingFile && (
-          <p className="text-xs text-emerald-400 font-medium">Attached: {gradingFile.name}</p>
-        )}
-
-        {/* OCR Error Panels */}
-        {ocrError === 'GRADING_SCALE_LOW_CONFIDENCE' && (
-          <div className="rounded-xl p-4 neo-card-sm text-amber-300 animate-slide-down">
-            <div className="flex gap-3">
-              <TriangleAlert size={20} className="shrink-0 mt-0.5 text-amber-400" />
-              <div className="flex-1">
-                <p className="text-sm font-semibold mb-1">Image unclear or blurry</p>
-                <p className="text-xs mb-3 text-slate-300">
-                  Ensure lighting is bright and table is upright.
-                </p>
-                <button 
-                  type="button" 
-                  onClick={() => { setOcrError(null); setGradingFile(null); setPreview(null) }}
-                  className="neo-button px-3 py-1.5 text-xs text-amber-300 font-semibold"
-                >
-                  Try again
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {ocrError === 'GRADING_SCALE_MALFORMED' && (
-          <div className="rounded-xl p-4 neo-card-sm text-rose-300 animate-slide-down">
-            <div className="flex gap-3">
-              <XCircle size={20} className="shrink-0 mt-0.5 text-rose-400" />
-              <div className="flex-1">
-                <p className="text-sm font-semibold mb-1">Grading table not found</p>
-                <p className="text-xs mb-3 text-slate-300">
-                  Please upload a clear screenshot of your university grading scale table.
-                </p>
-                <button 
-                  type="button" 
-                  onClick={() => { setOcrError(null); setGradingFile(null); setPreview(null) }}
-                  className="neo-button px-3 py-1.5 text-xs text-rose-300 font-semibold"
-                >
-                  Upload correct image
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Submit Button */}
-        <button
-          type="submit"
-          disabled={isLoading}
-          className="w-full h-12 neo-button-primary mt-3 flex items-center justify-center gap-2 disabled:opacity-50"
-        >
-          {isLoading ? (
-            <>
-              <Loader2 size={18} className="animate-spin" />
-              <span>Creating account...</span>
-            </>
-          ) : (
-            <>
-              <span>Create account</span>
-              <ArrowRight size={18} />
-            </>
-          )}
-        </button>
+        <AuthSubmit loading={isLoading} loadingText="Creating your account…">Create account</AuthSubmit>
       </form>
 
-      {/* Footer */}
-      <footer className="mt-6 pt-5 border-t border-slate-800 text-center">
-        <p className="text-sm text-slate-400">
-          Already have an account?{' '}
-          <Link href="/login" className="text-emerald-400 font-semibold hover:underline ml-1">
-            Log in
-          </Link>
-        </p>
-      </footer>
+      <p className="mt-8 text-slate-300">
+        Already have an account?{' '}
+        <Link href="/login" className="font-semibold text-emerald-400 hover:underline">Log in</Link>
+      </p>
     </>
   )
 }

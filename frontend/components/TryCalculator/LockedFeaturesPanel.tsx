@@ -12,7 +12,7 @@ export default function LockedFeaturesPanel({ onSignupClick }: LockedFeaturesPan
     'Detailed analytics & semester GPA trend charts',
     'Future GPA projection logic & goal tracking',
     'Track up to 12 semesters of academic history',
-    'Export grading sheet reports to official PDFs'
+    'Save your grade report as a PDF'
   ]
 
   return (

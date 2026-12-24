@@ -55,7 +55,13 @@ async def test_global_exception_handler_catches_unhandled_errors():
     def throwaway_route():
         raise ValueError("Simulated unexpected crash")
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+    # raise_app_exceptions=False is required here: Starlette's
+    # ServerErrorMiddleware calls the handler to build the 500 response and
+    # then re-raises so the ASGI server can log it. Under a real server
+    # (uvicorn) that re-raise is caught; with a bare ASGITransport it would
+    # propagate into the test instead of letting us assert on the response.
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         response = await client.get("/test-unhandled-exception")
         assert response.status_code == 500
         assert response.json() == {

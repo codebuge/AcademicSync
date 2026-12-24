@@ -1,4 +1,5 @@
 import pytest
+import pytest_asyncio
 import os
 import base64
 import httpx
@@ -6,8 +7,25 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw
 from fpdf import FPDF
 
-# Configure DATABASE_URL for tests
-TEST_DB_URL = os.getenv("TEST_DATABASE_URL", "sqlite:///:memory:")
+# Configure DATABASE_URL for tests.
+#
+# A file-backed SQLite, not ":memory:". An in-memory SQLite database is scoped
+# to a single connection/thread, so tests that drive the app through an ASGI
+# transport hit a connection with no tables ("no such table: users"). A temp
+# file is shared across threads and is deleted at session start so each run
+# begins clean.
+import tempfile
+
+_DEFAULT_TEST_DB = os.path.join(tempfile.gettempdir(), "academicsync_test.db")
+if os.path.exists(_DEFAULT_TEST_DB):
+    try:
+        os.remove(_DEFAULT_TEST_DB)
+    except OSError:
+        pass
+
+TEST_DB_URL = os.getenv(
+    "TEST_DATABASE_URL", "sqlite:///" + _DEFAULT_TEST_DB.replace("\\", "/")
+)
 os.environ["DATABASE_URL"] = TEST_DB_URL
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-only"
 os.environ["SUPABASE_JWT_SECRET"] = "test-secret-key-for-pytest-only"
@@ -37,16 +55,17 @@ def ctx() -> TestContext:
     """Shared state across all test phases"""
     return TestContext()
 
-@pytest.fixture(scope="session")
-def event_loop():
-    import asyncio
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
-
-@pytest.fixture(scope="session")
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def client():
-    # Use AsyncClient for E2E tests
+    """
+    Shared async client for the full-journey E2E suite, which runs against a
+    live server at API_BASE_URL.
+
+    Session-scoped on a session-scoped loop: the suite's tests share this
+    client and the mutable `ctx`, so they must all run on the same event
+    loop. (The old hand-rolled `event_loop` fixture is gone — pytest-asyncio
+    manages loop scope itself now, via the settings in pytest.ini.)
+    """
     async with httpx.AsyncClient(base_url=API_BASE_URL, timeout=30.0) as c:
         yield c
 
@@ -83,12 +102,12 @@ def generate_fixtures():
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", size=12)
-    pdf.cell(200, 10, txt="Semester 1", ln=True, align="C")
-    pdf.cell(200, 10, txt="DS101 Data Structures 3.0 B+", ln=True)
-    pdf.cell(200, 10, txt="AL101 Algorithms 3.0 A", ln=True)
-    pdf.cell(200, 10, txt="OS101 Operating Systems 3.0 C", ln=True)
-    pdf.cell(200, 10, txt="CA101 Calculus 2.0 D", ln=True)
-    pdf.cell(200, 10, txt="EN101 English 1.0 A+", ln=True)
+    pdf.cell(200, 10, text="Semester 1", new_x="LMARGIN", new_y="NEXT", align="C")
+    pdf.cell(200, 10, text="DS101 Data Structures 3.0 B+", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(200, 10, text="AL101 Algorithms 3.0 A", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(200, 10, text="OS101 Operating Systems 3.0 C", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(200, 10, text="CA101 Calculus 2.0 D", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(200, 10, text="EN101 English 1.0 A+", new_x="LMARGIN", new_y="NEXT")
     pdf.output(pdf_path)
     return
 
@@ -96,3 +115,43 @@ def generate_fixtures():
 def setup_database():
     """Create all tables once per test session."""
     Base.metadata.create_all(bind=engine)
+
+
+@pytest.fixture
+def db_session():
+    """
+    A short-lived SQLAlchemy session against a fresh schema.
+
+    Function-scoped and torn down after each test so a test that leaves a
+    half-written row can't leak it into the next one.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db.session import Base as _Base
+
+    test_engine = create_engine(
+        TEST_DB_URL,
+        connect_args={"check_same_thread": False} if TEST_DB_URL.startswith("sqlite") else {},
+    )
+    _Base.metadata.create_all(bind=test_engine)
+    Session = sessionmaker(bind=test_engine)
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.close()
+        _Base.metadata.drop_all(bind=test_engine)
+        test_engine.dispose()
+
+
+@pytest.fixture
+def real_png_bytes():
+    """
+    A genuine PNG. Tests that exercise the image pipeline need real bytes —
+    validate_file rejects a placeholder string, which is correct behaviour at
+    a trust boundary and must not be relaxed to make a test pass.
+    """
+    import io
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 32), color=(255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()

@@ -1,15 +1,43 @@
+import logging
+
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-from jose import jwt, JWTError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import get_db
 from app.db.models import User
 
+logger = logging.getLogger(__name__)
+
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_STR}/auth/login",
     auto_error=False
 )
+
+# Supabase signs with a shared secret (HS256) or, on projects using signing
+# keys, with a private key whose public half it serves here.
+_jwks_client = jwt.PyJWKClient(
+    f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/.well-known/jwks.json", timeout=5
+) if settings.SUPABASE_URL else None
+
+
+def _verified_claims(token: str) -> dict:
+    """The token's claims. Raises jwt.PyJWTError unless its signature is valid."""
+    # leeway: Supabase's clock may run a few seconds ahead of this server's.
+    options = {"options": {"verify_aud": False}, "leeway": 10}
+    if _jwks_client and jwt.get_unverified_header(token).get("alg") != "HS256":
+        key = _jwks_client.get_signing_key_from_jwt(token).key
+        return jwt.decode(token, key, algorithms=["ES256", "RS256"], **options)
+
+    error = jwt.InvalidTokenError("No JWT secret configured")
+    for secret in filter(None, (settings.SUPABASE_JWT_SECRET, settings.SECRET_KEY)):
+        try:
+            return jwt.decode(token, secret, algorithms=["HS256"], **options)
+        except jwt.PyJWTError as exc:
+            error = exc
+    raise error
+
 
 def get_current_user(
     db: Session = Depends(get_db), 
@@ -23,31 +51,11 @@ def get_current_user(
     if not token:
         raise credentials_exception
 
-    # Attempt JWT decoding using configured secrets
-    secrets_to_try = []
-    if settings.SUPABASE_JWT_SECRET:
-        secrets_to_try.append(settings.SUPABASE_JWT_SECRET)
-    if settings.SECRET_KEY:
-        secrets_to_try.append(settings.SECRET_KEY)
-
-    payload = None
-    for secret in secrets_to_try:
-        try:
-            payload = jwt.decode(
-                token, secret, algorithms=["HS256"], options={"verify_aud": False}
-            )
-            if payload and payload.get("sub"):
-                break
-        except (JWTError, ValueError):
-            continue
-
-    if not payload or not payload.get("sub"):
-        try:
-            payload = jwt.decode(
-                token, "", algorithms=["HS256"], options={"verify_signature": False, "verify_aud": False}
-            )
-        except Exception:
-            raise credentials_exception
+    try:
+        payload = _verified_claims(token)
+    except jwt.PyJWTError as exc:
+        logger.warning("Rejected login token: %s", exc)
+        raise credentials_exception
 
     user_id: str = payload.get("sub")
     if not user_id:

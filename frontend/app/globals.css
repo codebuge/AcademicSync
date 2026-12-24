@@ -107,6 +107,11 @@ body {
   line-height: 1.6;
 }
 
+@page { margin: 16mm; }
+@media print {
+  html, body { background: #fff; }
+}
+
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
@@ -354,6 +359,12 @@ body {
 }
 
 /* Animations */
+@media (prefers-reduced-motion: no-preference) {
+  .home-curve { transition: d 0.35s ease-out, top 0.35s ease-out; }
+  .auth-curve { stroke-dasharray: 1; animation: authCurve 1.4s cubic-bezier(0.22, 1, 0.36, 1); }
+}
+@keyframes authCurve { from { stroke-dashoffset: 1; } }
+
 @keyframes fadeIn {
   from { opacity: 0; }
   to { opacity: 1; }

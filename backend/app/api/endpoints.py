@@ -3,7 +3,6 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
 import uuid
-import re
 import time
 from datetime import datetime
 from jose import jwt
@@ -16,17 +15,19 @@ from app.services.auth import get_current_user, require_role
 from app.services.calculations import (
     calculate_gpa, calculate_cgpa, get_cgpa_projection,
     calculate_gpa_from_courses, get_course_breakdown,
-    calculate_public_gpa, calculate_private_gpa, calculate_private_cgpa
+    calculate_public_gpa, calculate_private_gpa, calculate_private_cgpa,
+    compute_course_impact, UnknownGradeError, DEFAULT_SCALE,
+    is_excluded_grade, score_to_letter, order_semesters
 )
 from app.services.semester_guard import SemesterGuard, SemesterGuardBlocked
-from app.services.pdf_parser import parse_transcript_pdf, reconcile_transcript, map_grade_to_score
+from app.services.pdf_parser import parse_transcript_pdf, map_grade_to_score, courses_match
 from app.services.ocr import perform_ocr, parse_grading_scale_table, check_rate_limit
 from app.models.schemas import (
     UserResponse, MarkCreate, MarkResponse, TranscriptResponse,
     OcrResponse, OcrGradingScaleResponse, GpaResponse, CgpaResponse,
     ProjectionResponse, ReconciliationResponse, PerformanceAnalysisResponse, SemesterAnalysis,
     MarkUpdate, GpaHistoryResponse, SemesterUpdate, PublicGpaRequest, PublicGpaResponse,
-    UserUpdate
+    UserUpdate, SemesterStatusResponse, GradingScaleUpdate, GradingScaleResponse
 )
 import time
 
@@ -40,6 +41,87 @@ except Exception as e:
     print(f"Supabase client initialization failed: {e}")
 
 router = APIRouter()
+
+
+def _immutability_reason(mark) -> Optional[str]:
+    """
+    Why a mark may not be changed by its owner, or None if it may.
+
+    Marks are created `verified` because this is a self-report tracker — the
+    student asserting their own grade (see MarkCreate.status). "Verified" on a
+    self-entered mark therefore means "the student says so", not "an
+    institution confirmed it", and the student must be able to correct their
+    own typo.
+
+    Two things genuinely are not the student's to rewrite:
+      - `locked` — SemesterGuard has closed the semester out.
+      - transcript-sourced — the value came from an institutional document, so
+        editing it would falsify the record.
+
+    Update and delete both route through here; previously update refused every
+    `verified` mark while delete allowed it, which (given marks are created
+    verified) meant a student could not fix a typo but could delete the mark
+    and re-add it.
+    """
+    if mark.status == "locked":
+        return "Cannot modify a locked mark — its semester has been closed out."
+    if mark.status == "verified" and mark.source == "transcript":
+        return "Cannot modify a mark verified from an official transcript."
+    return None
+
+
+def _validate_retake_target(db, user, mark_id, retake_of_mark_id):
+    """
+    Checks that a retake reference points at a real earlier attempt the
+    student owns.
+
+    Rejects: another student's mark (which would leak its existence and let
+    it into this student's GPA), a self-reference, and a two-step cycle.
+    Returns the original mark, or raises HTTPException.
+    """
+    if retake_of_mark_id == mark_id:
+        raise HTTPException(status_code=422, detail="A mark cannot be a retake of itself.")
+
+    original = db.query(Mark).filter(
+        Mark.id == retake_of_mark_id,
+        Mark.student_id == user.id,
+    ).first()
+    if original is None:
+        raise HTTPException(status_code=404, detail="Original attempt not found.")
+
+    if mark_id is not None and original.retake_of_mark_id == mark_id:
+        raise HTTPException(
+            status_code=422,
+            detail="That would make two marks retakes of each other.",
+        )
+    return original
+
+
+def _on_marks_changed(db, user):
+    """
+    The event path for a mark write — this codebase's equivalent of the
+    recalculate_gpa() trigger described in architecture.md section 3.
+
+    Drops the student's cached projections so the dashboard can't serve a
+    stale GPA, then runs the notification checks so a "target at risk" alert
+    lands in the same request cycle as the grade that caused it.
+
+    Deliberately non-fatal: a failure here must never lose the student's
+    grade, which is already committed by the time this runs.
+    """
+    from app.services import cache
+    from app.services.notification_engine import refresh_due_notifications
+
+    try:
+        cache.invalidate_student(user.id)
+    except Exception as exc:
+        print(f"Cache invalidation failed for {user.id}: {exc}")
+
+    try:
+        refresh_due_notifications(db, user)
+    except Exception as exc:
+        print(f"Notification refresh failed for {user.id}: {exc}")
+
 
 # In-memory rate limiting fallback for public calculator
 public_rates = {}
@@ -144,7 +226,11 @@ async def signup(
     """
     # Validate email
     try:
-        validate_email(email)
+        # check_deliverability=False keeps this to syntax validation. The
+        # default performs a live DNS/MX lookup, which puts a network call in
+        # the signup path — it fails outright offline and adds latency and
+        # flakiness when DNS is slow.
+        validate_email(email, check_deliverability=False)
     except EmailNotValidError:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -220,7 +306,6 @@ async def signup(
     try:
         user = db.query(User).filter((User.id == user_id) | (User.email == email)).first()
         if user:
-            user.id = user_id
             user.full_name = full_name
             user.role = "student"
             user.current_semester = current_semester
@@ -359,6 +444,10 @@ def update_me(
     """
     Update current user profile.
     """
+    if payload.email_reminders is not None:
+        if payload.email_reminders and not settings.SMTP_HOST:
+            raise HTTPException(status_code=503, detail="Email reminders are not set up on this server yet.")
+        current_user.email_reminders = payload.email_reminders
     if payload.full_name is not None:
         current_user.full_name = payload.full_name
         # If Supabase client is active, update Supabase user metadata as well
@@ -375,6 +464,17 @@ def update_me(
     return current_user
 
 
+@router.get("/users/me/semester", response_model=SemesterStatusResponse)
+def get_semester_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Whether the current semester is complete, and if not, what is missing.
+    """
+    return SemesterGuard.advance_status(db, current_user)
+
+
 @router.patch("/users/me/semester", response_model=UserResponse)
 def increment_semester(
     payload: Optional[SemesterUpdate] = None,
@@ -382,7 +482,8 @@ def increment_semester(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Increment current user semester by 1, or set to current_semester if provided in the body.
+    Move to the next semester once the current one is complete, or, to correct
+    a wrong number, set current_semester directly in the body.
     """
     if current_user.role != "student":
         raise HTTPException(
@@ -398,16 +499,100 @@ def increment_semester(
             )
         current_user.current_semester = payload.current_semester
     else:
-        if current_user.current_semester >= 12:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Semester cannot exceed 12."
-            )
+        semester_status = SemesterGuard.advance_status(db, current_user)
+        if not semester_status["ready"]:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=semester_status["reason"])
         current_user.current_semester += 1
         
     db.commit()
     db.refresh(current_user)
     return current_user
+
+
+# --- GRADING SCALE ENDPOINTS ---
+
+def _scale_response(scale_rows) -> dict:
+    """Scored rows, best grade first. I/W/Freeze rows are not editable: they never count."""
+    rows = [
+        {"letter_grade": r.letter_grade, "min_percent": r.min_percent, "gpa_points": r.gpa_points}
+        for r in scale_rows if r.min_percent is not None and r.gpa_points is not None
+    ]
+    is_default = not rows
+    if is_default:
+        rows = [
+            {"letter_grade": letter, "min_percent": low, "gpa_points": points}
+            for letter, low, points in DEFAULT_SCALE
+        ]
+    rows.sort(key=lambda r: r["min_percent"], reverse=True)
+    return {"rows": rows, "is_default": is_default}
+
+
+@router.get("/grading-scale", response_model=GradingScaleResponse)
+def get_grading_scale(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    The student's grading scale, or the default one if they have none.
+    """
+    return _scale_response(
+        db.query(GradingScaleRow).filter(GradingScaleRow.user_id == current_user.id).all()
+    )
+
+
+@router.put("/grading-scale", response_model=GradingScaleResponse)
+def replace_grading_scale(
+    payload: GradingScaleUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Replace the student's scale and bring their existing marks in line with it.
+    """
+    rows = sorted(payload.rows, key=lambda r: r.min_percent, reverse=True)
+    letters = [r.letter_grade.upper() for r in rows]
+    if len(set(letters)) != len(rows):
+        raise HTTPException(status_code=422, detail="Each letter grade can appear only once.")
+    if len({r.min_percent for r in rows}) != len(rows):
+        raise HTTPException(status_code=422, detail="Two grades cannot start at the same percent.")
+    if rows[-1].min_percent != 0:
+        raise HTTPException(status_code=422, detail="The lowest grade must start at 0%, so every score gets a grade.")
+    excluded = [letter for letter in letters if is_excluded_grade(letter)]
+    if excluded:
+        raise HTTPException(status_code=422, detail=f"{excluded[0]} never counts toward GPA, so it cannot have points.")
+
+    # Two saves at once would otherwise both insert a full set of rows.
+    db.query(User).filter(User.id == current_user.id).with_for_update().one()
+    db.query(GradingScaleRow).filter(
+        GradingScaleRow.user_id == current_user.id,
+        GradingScaleRow.min_percent.isnot(None),
+    ).delete(synchronize_session=False)
+
+    new_rows = []
+    upper = 100.0
+    for i, (row, letter) in enumerate(zip(rows, letters)):
+        new_rows.append(GradingScaleRow(
+            user_id=current_user.id, letter_grade=letter, gpa_points=row.gpa_points,
+            min_percent=row.min_percent, max_percent=upper, sort_order=i,
+        ))
+        upper = row.min_percent
+    db.add_all(new_rows)
+
+    for mark in db.query(Mark).filter(Mark.student_id == current_user.id).all():
+        if is_excluded_grade(mark.letter_grade):
+            continue
+        if mark.source == "transcript" and mark.letter_grade:
+            # The letter is the official part; its score was derived from the old scale.
+            try:
+                mark.score = map_grade_to_score(mark.letter_grade, new_rows)
+            except UnknownGradeError:
+                continue
+        else:
+            mark.letter_grade = score_to_letter(mark.score, new_rows)
+
+    db.commit()
+    _on_marks_changed(db, current_user)
+    return _scale_response(new_rows)
 
 
 # --- MARKS ENDPOINTS ---
@@ -427,24 +612,11 @@ def create_mark(
     # Fetch student's own grading scale to compute letter grade
     scale_rows = db.query(GradingScaleRow).filter(GradingScaleRow.user_id == student_id).all()
 
-    # Match score to letter grade
-    letter_grade = None
-    for row in scale_rows:
-        if mark_in.score >= row.min_percent and (row.max_percent is None or mark_in.score <= row.max_percent):
-            letter_grade = row.letter_grade
-            break
+    letter_grade = score_to_letter(mark_in.score, scale_rows)
 
-    if not letter_grade:
-        if mark_in.score >= 85:
-            letter_grade = "A"
-        elif mark_in.score >= 75:
-            letter_grade = "B"
-        elif mark_in.score >= 65:
-            letter_grade = "C"
-        elif mark_in.score >= 50:
-            letter_grade = "D"
-        else:
-            letter_grade = "F"
+    retake_of = getattr(mark_in, "retake_of_mark_id", None)
+    if retake_of:
+        _validate_retake_target(db, current_user, None, retake_of)
 
     mark = Mark(
         student_id=student_id,
@@ -453,13 +625,15 @@ def create_mark(
         max_score=mark_in.max_score,
         semester=mark_in.semester,
         credit_hours=mark_in.credit_hours,
-        letter_grade=letter_grade or mark_in.letter_grade,
+        letter_grade=letter_grade,
         status=getattr(mark_in, "status", None) or "verified",
-        source="manual"
+        source="manual",
+        retake_of_mark_id=retake_of,
     )
     db.add(mark)
     db.commit()
     db.refresh(mark)
+    _on_marks_changed(db, current_user)
     return mark
 
 
@@ -488,38 +662,49 @@ def update_mark(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Update a mark. Student can only edit their own marks if status is draft or pending_verification.
-    Status cannot be set to 'verified' directly by the student.
+    Update a mark.
+
+    The owner may correct their own self-reported marks. Locked marks and
+    transcript-verified marks are immutable (see _immutability_reason).
+    Status cannot be set to 'verified' or 'locked' directly by the student —
+    those transitions belong to SemesterGuard and transcript reconciliation.
     """
     mark = db.query(Mark).filter(Mark.id == mark_id).first()
     if not mark:
         raise HTTPException(status_code=404, detail="Mark not found.")
     if mark.student_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized to edit this mark.")
-    if mark.status in ("verified", "locked"):
-        raise HTTPException(status_code=403, detail="Cannot edit a verified or locked mark.")
+
+    requested = mark_in.model_dump(exclude_unset=True)
+    # Flagging a course as a retake is relationship metadata, not a grade
+    # edit: it changes no score or status, and it never touches the original
+    # attempt. So it is allowed on a verified/locked mark, while any other
+    # field on such a mark stays locked (backlog Tier 1 #4).
+    retake_only = set(requested.keys()) == {"retake_of_mark_id"}
+
+    blocked = _immutability_reason(mark)
+    if blocked and not retake_only:
+        raise HTTPException(status_code=403, detail=blocked)
     # Block direct status promotion to verified or locked
     if mark_in.status in ("verified", "locked"):
         raise HTTPException(status_code=403, detail="Cannot set mark status to verified or locked directly.")
 
     # Apply updates
-    update_data = mark_in.model_dump(exclude_unset=True)
+    update_data = requested
+    if update_data.get("retake_of_mark_id"):
+        _validate_retake_target(db, current_user, mark.id, update_data["retake_of_mark_id"])
+
     for field, value in update_data.items():
         setattr(mark, field, value)
 
     # Recompute letter grade if score changed
     if "score" in update_data:
         scale_rows = db.query(GradingScaleRow).filter(GradingScaleRow.user_id == current_user.id).all()
-        letter_grade = None
-        for row in scale_rows:
-            if mark.score >= row.min_percent and (row.max_percent is None or mark.score <= row.max_percent):
-                letter_grade = row.letter_grade
-                break
-        if letter_grade:
-            mark.letter_grade = letter_grade
+        mark.letter_grade = score_to_letter(mark.score, scale_rows)
 
     db.commit()
     db.refresh(mark)
+    _on_marks_changed(db, current_user)
     return mark
 
 
@@ -530,18 +715,23 @@ def delete_mark(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Delete a mark. Student can only delete their own draft or pending_verification marks.
+    Delete a mark.
+
+    Same boundary as update: the owner may remove their own self-reported
+    marks, but not a locked one or one verified from an official transcript.
     """
     mark = db.query(Mark).filter(Mark.id == mark_id).first()
     if not mark:
         raise HTTPException(status_code=404, detail="Mark not found.")
     if mark.student_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized to delete this mark.")
-    if mark.status == "locked":
-        raise HTTPException(status_code=403, detail="Cannot delete a locked mark.")
+    blocked = _immutability_reason(mark)
+    if blocked:
+        raise HTTPException(status_code=403, detail=blocked)
 
     db.delete(mark)
     db.commit()
+    _on_marks_changed(db, current_user)
     return None
 
 
@@ -602,13 +792,20 @@ def ocr_extract(
 @router.post("/transcripts", response_model=ReconciliationResponse)
 def upload_and_parse_transcript(
     file: UploadFile = File(...),
-    semester: Optional[str] = None,
+    semester: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     Upload PDF transcript, run OCR, and reconcile against student's pending marks.
     Gated to Semester 2+ using SemesterGuard.
+
+    `semester` is a FORM field, not a query parameter. This request is
+    multipart (it carries the PDF), and every client sends the semester as a
+    form field alongside it. Declared as a bare Optional it was read as a
+    query param, so it arrived as None on every real request — which silently
+    disabled the duplicate-transcript check below and let a re-upload insert a
+    second copy of every course, inflating the student's credit hours and GPA.
     """
     # Semester Guard check
     SemesterGuard.check_transcript_upload(current_user.current_semester)
@@ -673,6 +870,7 @@ def upload_and_parse_transcript(
         verified_count = 0
         new_count = 0
         unmatched_courses = []
+        unparsed_courses = []
 
         # Find target semester from file or body
         target_sem = semester or (parsed_semesters[0]["semester_name"] if parsed_semesters else None)
@@ -684,8 +882,11 @@ def upload_and_parse_transcript(
             Mark.student_id == current_user.id,
             Mark.semester == target_sem
         ).all()
-        db_marks_by_name = {m.course_name.lower().strip(): m for m in db_marks}
-        matched_marks = set()
+        # ponytail: linear scan per transcript course instead of a dict
+        # lookup — matching is fuzzier than equality (see courses_match), and
+        # both lists are one student's courses for one semester. Index by
+        # course code if a student ever has hundreds.
+        matched_ids = set()
 
         for parsed_sem_block in parsed_semesters:
             # Reconcile only matching semesters if target semester specified
@@ -693,18 +894,34 @@ def upload_and_parse_transcript(
                 continue
                 
             for course in parsed_sem_block["courses"]:
-                c_name = course["course_name"].lower().strip()
-                score = map_grade_to_score(course["grade"], scale_rows)
-                
-                if c_name in db_marks_by_name:
+                try:
+                    score = map_grade_to_score(course["grade"], scale_rows)
+                except UnknownGradeError:
+                    # Unrecognised grade — record it as unparseable rather
+                    # than inventing a score the student never earned.
+                    unparsed_courses.append(course["course_name"])
+                    continue
+
+                # An excluded code (I/P/NP/W) has no numeric score. The mark
+                # is still recorded so the student sees the course, but
+                # letter_grade keeps it out of every GPA calculation.
+                score = 0.0 if score is None else score
+
+                existing = next(
+                    (m for m in db_marks
+                     if m.id not in matched_ids
+                     and courses_match(m.course_name, course["course_name"])),
+                    None,
+                )
+                if existing is not None:
                     # Match! Promote to verified
-                    mark = db_marks_by_name[c_name]
+                    mark = existing
                     mark.status = "verified"
                     mark.source = "transcript"
                     mark.score = score
                     mark.letter_grade = course["grade"]
                     verified_count += 1
-                    matched_marks.add(c_name)
+                    matched_ids.add(mark.id)
                 else:
                     # New mark! Insert directly as verified
                     new_mark = Mark(
@@ -721,9 +938,13 @@ def upload_and_parse_transcript(
                     new_count += 1
 
         # Unmatched marks: pending marks in db that weren't found in transcript
-        for c_name, mark in db_marks_by_name.items():
-            if c_name not in matched_marks and mark.status == "pending_verification":
+        for mark in db_marks:
+            if mark.id not in matched_ids and mark.status == "pending_verification":
                 unmatched_courses.append(mark.course_name)
+
+        # Courses whose grade code we couldn't map also need the student's
+        # attention, so they surface in the same list rather than vanishing.
+        unmatched_courses.extend(unparsed_courses)
 
         # Update transcript status
         transcript.parse_status = "parsed"
@@ -739,7 +960,9 @@ def upload_and_parse_transcript(
         }
         TRANSCRIPT_DIFFS[transcript.id] = diff_data
 
-        # Run overall GPA trigger recalculation
+        # Transcript reconciliation promotes marks to verified, so the same
+        # invalidate-and-notify path a manual mark write takes must run here.
+        _on_marks_changed(db, current_user)
         return diff_data
 
     except Exception as e:
@@ -821,7 +1044,8 @@ def get_gpa_history(
         .all()
     )
     if results:
-        results.sort(key=lambda x: int(re.search(r'\d+', x.semester).group()) if re.search(r'\d+', x.semester) else 0)
+        order = order_semesters(results)
+        results.sort(key=lambda r: order.index(r.semester))
         return results
 
     # Fallback: dynamically calculate trend (especially on SQLite where Postgres triggers don't run)
@@ -832,8 +1056,7 @@ def get_gpa_history(
     if not verified_marks:
         return []
         
-    semesters = list({m.semester for m in verified_marks})
-    semesters.sort(key=lambda s: int(re.search(r'\d+', s).group()) if re.search(r'\d+', s) else 0)
+    semesters = order_semesters(verified_marks)
     
     history = []
     accumulated_marks = []
@@ -843,9 +1066,10 @@ def get_gpa_history(
         accumulated_marks.extend(sem_marks)
         cgpa_at_time = calculate_cgpa(accumulated_marks, scale_rows)
         history.append({
+            "student_id": current_user.id,
             "semester": sem,
             "gpa": gpa,
-            "cgpa_at_time": cgpa_at_time
+            "cgpa_at_time": cgpa_at_time,
         })
     return history
 
@@ -918,7 +1142,7 @@ def get_analysis(
     cgpa = calculate_cgpa(all_marks, scale_rows)
     
     # Calculate semester-by-semester analysis
-    semesters = {m.semester for m in all_marks}
+    semesters = order_semesters(all_marks)
     semesters_performance = []
     
     for sem in semesters:

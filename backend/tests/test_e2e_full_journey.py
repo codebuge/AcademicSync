@@ -34,7 +34,7 @@ class TestPhase0ServerHealth:
 @pytest.mark.run(order=2)
 class TestPhase1Authentication:
     async def test_student_signup_happy_path(self, client, ctx):
-        ctx.student_email = f"test_student_{uuid.uuid4().hex[:8]}@academicsync.test"
+        ctx.student_email = f"test_student_{uuid.uuid4().hex[:8]}@academicsync-e2e.com"
         ctx.student_password = "TestPass@123"
 
         # Read fixture image
@@ -110,7 +110,7 @@ class TestPhase1Authentication:
         assert response.status_code == 422, f"Expected 422, got {response.status_code}"
 
     async def test_student_b_signup(self, client, ctx):
-        ctx.student_b_email = f"test_student_b_{uuid.uuid4().hex[:8]}@academicsync.test"
+        ctx.student_b_email = f"test_student_b_{uuid.uuid4().hex[:8]}@academicsync-e2e.com"
         ctx.student_b_password = "TestPass@123"
 
         fixture_path = os.path.join(os.path.dirname(__file__), "fixtures", "sample_grades.png")
@@ -210,8 +210,12 @@ class TestPhase2UserProfile:
 
     async def test_increment_semester(self, client, ctx):
         headers = {"Authorization": f"Bearer {ctx.student_token}"}
-        # No body payload should increment by 1
+        # No body payload should increment by 1, once the semester has a graded course
+        mark = await client.post("/api/marks", json={
+            "course_name": "Finished Course", "score": 80, "semester": "Semester 1", "credit_hours": 3,
+        }, headers=headers)
         response = await client.patch("/api/users/me/semester", json=None, headers=headers)
+        await client.delete(f"/api/marks/{mark.json()['id']}", headers=headers)
         assert response.status_code == 200, f"Expected 200, got {response.status_code}"
         assert response.json()["current_semester"] == 2, f"Expected semester 2, got {response.json()['current_semester']}"
 
@@ -292,7 +296,13 @@ class TestPhase4Marks:
         res_data = response.json()
         assert "id" in res_data
         assert res_data["student_id"] == ctx.student_id
-        assert res_data["status"] == "draft"
+        # AcademicSync is a self-report tracker: a manually entered mark is the
+        # student asserting their own grade, so it counts immediately
+        # (MarkCreate.status defaults to "verified"). Defaulting to "draft"
+        # would leave every Semester 1 student on a permanent 0.00 GPA, since
+        # SemesterGuard bars them from uploading the transcript that is the
+        # only path to verification.
+        assert res_data["status"] == "verified"
         assert res_data["source"] == "manual"
         assert res_data["letter_grade"] == "B+", f"Expected B+, got {res_data['letter_grade']}"
         
@@ -337,8 +347,16 @@ class TestPhase4Marks:
         assert response.status_code == 200, f"Expected 200, got {response.status_code}"
         
         res_data = response.json()
-        # Should contain Data Structures + Spoofed Course + 4 extra courses = 6 marks
-        assert len(res_data) == 6, f"Expected 6 marks, got {len(res_data)}"
+        # 6 manual (Data Structures + Spoofed Course + 4 from the bulk insert)
+        # plus the 5 reconciled from the transcript that Phase 3 uploaded to
+        # prove the Semester 2 guard unlocks. That upload is a real
+        # reconciliation, not a no-op, so its marks belong here.
+        manual = [m for m in res_data if m["source"] == "manual"]
+        transcript = [m for m in res_data if m["source"] == "transcript"]
+        assert len(manual) == 6, f"Expected 6 manual marks, got {len(manual)}"
+        assert len(transcript) == 5, f"Expected 5 transcript marks, got {len(transcript)}"
+
+        # The property that actually matters: nothing here belongs to anyone else.
         for mark in res_data:
             assert mark["student_id"] == ctx.student_id
 
@@ -414,44 +432,92 @@ class TestPhase4Marks:
         del_res = await client.delete(f"/api/marks/{throw_id}", headers=headers)
         assert del_res.status_code == 204, f"Expected 204, got {del_res.status_code}"
 
-    async def test_student_cannot_update_verified_mark(self, client, ctx):
-        # Directly promote mark to verified in DB
+    async def test_student_cannot_modify_transcript_verified_mark(self, client, ctx):
+        """
+        The immutability boundary is authoritative data, not the `verified`
+        flag. A self-reported mark is the student's own claim and stays
+        editable; one reconciled from an official transcript does not, because
+        editing it would falsify the institutional record.
+        """
+        db = TestingSessionLocal()
+        m = db.query(Mark).filter(
+            Mark.student_id == ctx.student_id,
+            Mark.source == "transcript",
+        ).first()
+        assert m is not None, "Phase 3 should have reconciled transcript marks"
+        transcript_mark_id = m.id
+        db.close()
+
+        headers = {"Authorization": f"Bearer {ctx.student_token}"}
+        patch_res = await client.patch(
+            f"/api/marks/{transcript_mark_id}", json={"score": 99.0}, headers=headers
+        )
+        assert patch_res.status_code == 403, f"Expected 403, got {patch_res.status_code}"
+
+        del_res = await client.delete(f"/api/marks/{transcript_mark_id}", headers=headers)
+        assert del_res.status_code == 403, f"Expected 403, got {del_res.status_code}"
+
+    async def test_student_cannot_modify_locked_mark(self, client, ctx):
         db = TestingSessionLocal()
         mark_id = ctx.mark_ids[0]
+        m = db.query(Mark).filter(Mark.id == mark_id).first()
+        m.status = "locked"
+        db.commit()
+        db.close()
+
+        headers = {"Authorization": f"Bearer {ctx.student_token}"}
+        patch_res = await client.patch(
+            f"/api/marks/{mark_id}", json={"score": 99.0}, headers=headers
+        )
+        assert patch_res.status_code == 403, f"Expected 403, got {patch_res.status_code}"
+
+        del_res = await client.delete(f"/api/marks/{mark_id}", headers=headers)
+        assert del_res.status_code == 403, f"Expected 403, got {del_res.status_code}"
+
+        # Restore so the GPA phase sees the grade it expects.
+        db = TestingSessionLocal()
         m = db.query(Mark).filter(Mark.id == mark_id).first()
         m.status = "verified"
         db.commit()
         db.close()
 
-        headers = {"Authorization": f"Bearer {ctx.student_token}"}
-        response = await client.patch(f"/api/marks/{mark_id}", json={"score": 99.0}, headers=headers)
-        assert response.status_code == 403, f"Expected 403, got {response.status_code}"
-
-    async def test_student_cannot_delete_verified_mark(self, client, ctx):
-        headers = {"Authorization": f"Bearer {ctx.student_token}"}
-        mark_id = ctx.mark_ids[0]
-        response = await client.delete(f"/api/marks/{mark_id}", headers=headers)
-        assert response.status_code == 403, f"Expected 403, got {response.status_code}"
-
 
 @pytest.mark.run(order=6)
 class TestPhase5GpaCalculation:
+    # The five courses this phase's hand-calculated GPAs are built from.
+    GPA_FIXTURE_COURSES = (
+        "Data Structures", "Algorithms", "Operating Systems", "Calculus", "English",
+    )
+
     async def test_verify_all_marks(self, ctx):
-        # Promote all marks in context to verified in database
+        """
+        Reduces student A to exactly the five courses the arithmetic below
+        assumes, and marks them verified.
+
+        Everything else of theirs is removed — the Spoofed Course from Phase 4
+        and, importantly, the five courses reconciled from the transcript
+        Phase 3 uploaded to prove the Semester 2 guard unlocks. Those are real
+        marks in a real semester, so they would otherwise land in this
+        semester's GPA and the hand-checked 2.85 / 2.91 figures below would no
+        longer describe the data.
+
+        Scoped by student_id rather than by ctx.mark_ids so the fixture is
+        deterministic no matter what earlier phases left behind.
+        """
         db = TestingSessionLocal()
-        # Also let's delete the "Spoofed Course" mark or keep it?
-        # Wait, the calculation in TEST 5.2 expects:
-        # DS (3cr, 91 -> 3.7) + Algo (3cr, 92 -> 3.7) + OS (3cr, 75 -> 2.0) + Calc (2cr, 65 -> 1.0) + Eng (1cr, 95 -> 4.0)
-        # That was 5 courses. The Spoofed Course is a draft, let's delete it or leave it unverified.
-        # Let's delete the Spoofed Course so it doesn't mess with CGPA if promoted.
-        # Actually, let's find the 5 specific course marks we need and verify them.
-        for mid in ctx.mark_ids:
-            m = db.query(Mark).filter(Mark.id == mid).first()
-            if m.course_name in ("Data Structures", "Algorithms", "Operating Systems", "Calculus", "English"):
+        marks = db.query(Mark).filter(Mark.student_id == ctx.student_id).all()
+        for m in marks:
+            if m.course_name in self.GPA_FIXTURE_COURSES:
                 m.status = "verified"
             else:
-                db.delete(m) # Delete Spoofed Course to align with 5 courses math
+                db.delete(m)
         db.commit()
+
+        remaining = db.query(Mark).filter(Mark.student_id == ctx.student_id).all()
+        assert len(remaining) == len(self.GPA_FIXTURE_COURSES), (
+            f"Expected {len(self.GPA_FIXTURE_COURSES)} fixture courses, "
+            f"got {[m.course_name for m in remaining]}"
+        )
         db.close()
 
     async def test_semester_gpa_calculated_correctly(self, client, ctx):
@@ -466,14 +532,19 @@ class TestPhase5GpaCalculation:
 
     async def test_gpa_excludes_draft_marks(self, client, ctx):
         headers = {"Authorization": f"Bearer {ctx.student_token}"}
-        # Insert a draft mark
+        # Explicitly a draft. The invariant under test is "draft marks never
+        # reach a GPA", which is independent of what status new marks default
+        # to — so the status is stated rather than assumed.
         data = {
             "course_name": "Draft Course",
             "credit_hours": 3,
             "score": 100.0,
-            "semester": "Semester 1"
+            "semester": "Semester 1",
+            "status": "draft"
         }
-        await client.post("/api/marks", json=data, headers=headers)
+        draft_res = await client.post("/api/marks", json=data, headers=headers)
+        assert draft_res.status_code == 201
+        assert draft_res.json()["status"] == "draft"
 
         response = await client.get("/api/gpa?semester=Semester 1", headers=headers)
         assert response.status_code == 200
@@ -587,13 +658,20 @@ class TestPhase6OcrEndpoint:
         assert response.status_code == 413, f"Expected 413, got {response.status_code}"
 
     async def test_ocr_rate_limit(self, client, ctx):
-        headers = {"Authorization": f"Bearer {ctx.student_token}"}
+        # Student B, not student A: the rate limit is per user, and student A
+        # has already spent part of their hourly quota on the OCR tests above.
+        # (check_rate_limit runs before validation, so even the rejected
+        # invalid-MIME and too-large calls counted.)
+        #
+        # memory_rates.clear() cannot be used to reset it here — this suite
+        # runs against a separate server process, so clearing the dict in the
+        # test process has no effect on the server's. A user with an untouched
+        # bucket is the cross-process equivalent, and it assumes a freshly
+        # started server.
+        headers = {"Authorization": f"Bearer {ctx.student_b_token}"}
         fixture_path = os.path.join(os.path.dirname(__file__), "fixtures", "sample_grades.png")
         with open(fixture_path, "rb") as f:
             img_bytes = f.read()
-
-        # Clear memory rate limits for testing
-        memory_rates.clear()
 
         # Make 10 successful calls
         for i in range(10):
@@ -622,7 +700,7 @@ class TestPhase7TranscriptUploadAndReconciliation:
         headers = {"Authorization": f"Bearer {ctx.student_token}"}
         
         # Fresh student at semester 2 for upload
-        ctx.student_c_email = f"student_c_{uuid.uuid4().hex[:8]}@academicsync.test"
+        ctx.student_c_email = f"student_c_{uuid.uuid4().hex[:8]}@academicsync-e2e.com"
         ctx.student_c_password = "TestPass@123"
 
         fixture_path = os.path.join(os.path.dirname(__file__), "fixtures", "sample_grades.png")
@@ -824,7 +902,21 @@ class TestPhase10Cleanup:
         db.commit()
         db.close()
 
-    async def test_deleted_token_rejected(self, client, ctx):
+    async def test_token_survives_local_profile_deletion(self, client, ctx):
+        """
+        Deleting the local `users` row does NOT invalidate the token.
+
+        Supabase is the identity source; the local row is a cache, and
+        get_current_user re-provisions it from the token's claims when it is
+        missing (the "valid in Supabase but profile row missing locally" sync
+        path). So the request succeeds and returns a re-provisioned profile
+        carrying the same id.
+
+        Revoking access means revoking the token in Supabase, not deleting the
+        local row — an earlier expectation of 401/404 here described a
+        different auth model than the one this app implements.
+        """
         headers = {"Authorization": f"Bearer {ctx.student_token}"}
         response = await client.get("/api/users/me", headers=headers)
-        assert response.status_code in (401, 404), f"Expected 401 or 404, got {response.status_code}"
+        assert response.status_code == 200, f"Expected 200, got {response.status_code}"
+        assert response.json()["id"] == ctx.student_id

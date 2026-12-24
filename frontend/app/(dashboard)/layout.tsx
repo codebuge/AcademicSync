@@ -6,13 +6,18 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { createClient } from '@/lib/supabase'
 import { useAppStore } from '@/store/useAppStore'
-import { LayoutDashboard, BookOpen, FileText, TrendingUp, LogOut, Menu, X, GraduationCap, ChevronRight, Settings } from 'lucide-react'
+import { LayoutDashboard, BookOpen, FileText, TrendingUp, LogOut, Menu, X, ChevronRight, Settings, Target, CalendarRange, FlaskConical, PencilLine } from 'lucide-react'
+import { Logo } from '@/components/Logo'
 
 const navItems = [
   { href: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
   { href: '/marks', icon: BookOpen, label: 'Marks' },
+  { href: '/courses', icon: PencilLine, label: 'Course Marks' },
   { href: '/transcript', icon: FileText, label: 'Transcript' },
   { href: '/analysis', icon: TrendingUp, label: 'Analysis' },
+  { href: '/goals', icon: Target, label: 'Goals' },
+  { href: '/planner', icon: CalendarRange, label: 'Planner' },
+  { href: '/simulator', icon: FlaskConical, label: 'Simulator' },
   { href: '/settings', icon: Settings, label: 'Settings' },
 ]
 
@@ -32,8 +37,8 @@ function SidebarContent({ onClose }: { onClose?: () => void }) {
     <div className="flex flex-col h-full py-6 px-4">
       {/* Logo */}
       <div className="flex items-center gap-3 px-2 mb-8">
-        <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 bg-gradient-to-br from-emerald-500 to-emerald-700">
-          <GraduationCap size={20} color="white" />
+        <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 bg-white/5 border border-white/10">
+          <Logo size={24} />
         </div>
         <span className="font-bold text-lg gradient-text">AcademicSync</span>
         {onClose && (
@@ -97,6 +102,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     '/marks': 'Marks Entry',
     '/transcript': 'Transcript Upload',
     '/analysis': 'GPA Analysis',
+    '/goals': 'Goals',
+    '/planner': 'Semester Planner',
+    '/simulator': 'What-If Simulator',
+    '/courses': 'Course Marks',
     '/settings': 'Settings',
   }
   const pageTitle = titleMap[pathname] || 'AcademicSync'
@@ -105,10 +114,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     if (user) { setLoading(false); return }
     const supabase = createClient()
-    supabase.auth.getUser().then(({ data }) => {
-      if (!data.user) { router.push('/login'); return }
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!session) { router.push('/login'); return }
       fetch('/api/users/me', {
-        headers: { Authorization: `Bearer ${data.user.id}` },
+        headers: { Authorization: `Bearer ${session.access_token}` },
       })
         .then(r => r.ok ? r.json() : null)
         .then(profile => { if (profile) setUser(profile) })

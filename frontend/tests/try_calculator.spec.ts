@@ -145,3 +145,18 @@ test.describe('GPA Try Calculator', () => {
     expect(parsed.courses[0].course_name).toBe('Draft Course');
   });
 });
+
+test('final exam calculator shows the score needed for each grade', async ({ page }) => {
+  await page.goto('/try');
+  const section = page.locator('#final-exam');
+  for (const [row, score] of [[1, '90'], [2, '80'], [3, '70']]) {
+    await section.getByLabel(`Score, row ${row}`).fill(String(score));
+  }
+  // Earned 18 + 8 + 21 = 47 of 100, and the final is worth 40.
+  await expect(section.getByText('Your final exam counts for 40%.')).toBeVisible();
+  await expect(section.getByRole('row', { name: /^A \(/ })).toContainText('Out of reach');
+  await expect(section.getByRole('row', { name: /^A- / })).toContainText('82.5%');
+  await expect(section.getByRole('row', { name: /^C\+ / })).toContainText('42.5%');
+  await section.getByLabel('Weight, row 1').fill('60');
+  await expect(section.getByText(/leaves nothing for the final/)).toBeVisible();
+});

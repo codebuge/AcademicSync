@@ -174,8 +174,12 @@ class TestGpaProjection:
         )
         assert res["achievable"] is False
 
-    def test_projection_already_exceeded_target(self):
-        # Current CGPA is 3.8, target is 3.5. Required GPA is negative -> achievable: True, clamped display: 0.0
+    def test_projection_still_requires_work_when_target_below_current(self):
+        # Current CGPA 3.8 with 30 credits done and 30 credits still to earn.
+        # Sitting above the target today does NOT mean it's banked: coasting
+        # through the remaining 30 credits would drag the CGPA down, so a
+        # positive required GPA here is correct, not an "already exceeded".
+        # required = (3.5*60 - 3.8*30) / 30 = 3.2
         res = get_cgpa_projection(
             target_cgpa=3.5,
             remaining_semesters=2,
@@ -184,7 +188,63 @@ class TestGpaProjection:
             scale_rows=standard_scale
         )
         assert res["achievable"] is True
-        assert res["required_gpa"] == 0.0
+        assert res["already_exceeded"] is False
+        assert res["required_gpa"] == 3.2
+
+    def test_projection_already_exceeded_target(self):
+        # Target so far below current standing that even a 0.0 across every
+        # remaining credit still lands above it -> already_exceeded.
+        # required = (1.5*60 - 3.8*30) / 30 = -0.8
+        res = get_cgpa_projection(
+            target_cgpa=1.5,
+            remaining_semesters=2,
+            current_cgpa=3.8,
+            completed_credits=30.0,
+            scale_rows=standard_scale
+        )
+        assert res["achievable"] is True
+        assert res["already_exceeded"] is True
+
+    def test_projection_no_remaining_credits_is_not_divide_by_zero(self):
+        # Graduating student: nothing left to earn. Achievability collapses
+        # to "did you already hit it", and required_gpa is None (no credits
+        # to require anything of) rather than 0.0 or a crash.
+        res = get_cgpa_projection(
+            target_cgpa=3.5,
+            remaining_semesters=0,
+            current_cgpa=3.6,
+            completed_credits=60.0,
+            scale_rows=standard_scale
+        )
+        assert res["required_gpa"] is None
+        assert res["achievable"] is True
+        assert res["already_exceeded"] is True
+
+        missed = get_cgpa_projection(
+            target_cgpa=3.9,
+            remaining_semesters=0,
+            current_cgpa=3.6,
+            completed_credits=60.0,
+            scale_rows=standard_scale
+        )
+        assert missed["achievable"] is False
+        assert missed["already_exceeded"] is False
+
+    def test_projection_reads_actual_remaining_credits_not_hardcoded_15(self):
+        # remaining_credits must win over remaining_semesters * 15.0.
+        # With 6 real credits left: (3.5*36 - 3.4*30) / 6 = 4.0
+        res = get_cgpa_projection(
+            target_cgpa=3.5,
+            remaining_semesters=1,
+            current_cgpa=3.4,
+            completed_credits=30.0,
+            scale_rows=standard_scale,
+            remaining_credits=6.0,
+        )
+        assert res["required_gpa"] == 4.0
+        # The old hardcoded 15-credit assumption would have asked for only
+        # 3.7 here, understating what the student actually needs.
+        assert res["required_gpa"] > 3.7
 
 
 # Volatility and trigger-based batch recalculation isolation test

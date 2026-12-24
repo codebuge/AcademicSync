@@ -13,6 +13,7 @@ import {
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ReferenceLine, PieChart as RechartsPie, Pie, Cell
 } from 'recharts'
 import type { PerformanceAnalysisResponse, Mark } from '@/types'
+import { SemesterComparison } from '@/components/planning/SemesterComparison'
 
 const projectionSchema = z.object({
   target: z.number().min(0).max(4),
@@ -120,6 +121,11 @@ export default function AnalysisPage() {
           {' · '}{data?.total_courses_count ?? 0} total courses
         </p>
       </div>
+
+      {/* Per-semester GPA, credit load and grade distribution.
+          Self-contained: fetches /api/gpa/history itself and renders nothing
+          if that call fails, so it can't break the rest of the page. */}
+      <SemesterComparison />
 
       {/* Bento Grid Row 1: Trend & Projection */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

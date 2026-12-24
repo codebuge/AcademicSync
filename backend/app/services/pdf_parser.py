@@ -6,17 +6,29 @@ import pdfplumber
 from datetime import datetime
 from sqlalchemy.orm import Session
 from app.db.models import Mark, User, Transcript, GradingScaleRow
+# Single source of truth for grade scoring — this module no longer keeps its
+# own GRADE_TO_POINTS copy, which used to drift from calculations.py.
+from app.services.calculations import (
+    GRADE_TO_POINTS,
+    EXCLUDED_GRADE_CODES,
+    UnknownGradeError,
+    letter_to_grade_points,
+)
 
-GRADE_TO_POINTS = {
-    "A+": 4.0, "A": 4.0, "A-": 3.7,
-    "B+": 3.3, "B": 3.0, "B-": 2.7,
-    "C+": 2.3, "C": 2.0, "C-": 1.7,
-    "D+": 1.3, "D": 1.0, "F": 0.0
-}
 
-def get_grade_points(grade: str, default_points: float = 0.0) -> float:
-    grade_clean = grade.strip().upper()
-    return GRADE_TO_POINTS.get(grade_clean, default_points)
+def get_grade_points(grade: str, default_points: float = 0.0) -> Optional[float]:
+    """
+    Grade points for a letter grade.
+
+    Returns None for intentionally excluded codes (I/P/NP/W/FRZ) — these
+    have no grade points and must not be collapsed to 0.0/F. Unrecognised
+    grades fall back to `default_points` for backward compatibility with
+    existing callers.
+    """
+    try:
+        return letter_to_grade_points(grade)
+    except UnknownGradeError:
+        return default_points
 
 def parse_transcript_pdf(file_bytes: bytes) -> List[Dict[str, Any]]:
     """
@@ -222,49 +234,97 @@ def parse_transcript_pdf(file_bytes: bytes) -> List[Dict[str, Any]]:
     return semesters
 
 
-def map_grade_to_score(grade: str, scale_rows: List[GradingScaleRow]) -> float:
+# Representative midpoint score per letter grade, used only when the student
+# has no grading-scale row for that letter. Covers exactly the letters in
+# GRADE_TO_POINTS, so anything outside both is a genuine unknown.
+DEFAULT_GRADE_MIDPOINTS = {
+    "A+": 98.0, "A": 95.0, "A-": 91.0,
+    "B+": 88.0, "B": 85.0, "B-": 81.0,
+    "C+": 78.0, "C": 75.0, "C-": 71.0,
+    "D+": 68.0, "D": 65.0, "D-": 62.0,
+    "F": 50.0,
+}
+
+
+def map_grade_to_score(grade: str, scale_rows: List[GradingScaleRow]) -> Optional[float]:
     """
     Finds a midpoint score corresponding to a letter grade in the user's scale.
+
+    Returns:
+        - A float midpoint score for a letter grade that carries grade points.
+        - None for an intentionally excluded code (I/P/NP/W/FRZ). These
+          appear on transcripts but have no numeric score; callers must
+          record the letter grade and leave the course out of GPA rather
+          than inventing a score for it.
+
+    Raises:
+        UnknownGradeError: for a grade recognised by neither the student's
+          scale nor the default map. Previously this fell through to a
+          fabricated 70.0, silently turning an unparseable grade into a C+.
     """
-    for row in scale_rows:
-        if row.letter_grade.upper() == grade.upper():
-            max_p = row.max_percent or 100.0
-            return (row.min_percent + max_p) / 2.0
-            
-    # Default fallbacks
-    defaults = {
-        "A+": 98.0, "A": 95.0, "A-": 91.0,
-        "B+": 88.0, "B": 85.0, "B-": 81.0,
-        "C+": 78.0, "C": 75.0, "C-": 71.0,
-        "D+": 68.0, "D": 65.0, "F": 50.0
-    }
-    return defaults.get(grade.upper(), 70.0)
+    if grade is None:
+        raise UnknownGradeError("")
+
+    grade_clean = grade.strip().upper()
+    if grade_clean in EXCLUDED_GRADE_CODES:
+        return None
+
+    for row in scale_rows or []:
+        if (row.letter_grade or "").strip().upper() == grade_clean:
+            if row.gpa_points is None:
+                # Scale row marked as excluded by design.
+                return None
+            min_p = row.min_percent
+            if min_p is None:
+                break
+            max_p = row.max_percent if row.max_percent is not None else 100.0
+            return (min_p + max_p) / 2.0
+
+    if grade_clean in DEFAULT_GRADE_MIDPOINTS:
+        return DEFAULT_GRADE_MIDPOINTS[grade_clean]
+
+    raise UnknownGradeError(grade)
 
 
-def reconcile_transcript(db: Session, student_id: str, transcript_id: str) -> Dict[str, Any]:
-    """
-    Reconciles parsed transcript semesters/courses against existing database marks.
-    Updates matching pending marks, inserts new marks, and tracks unmatched marks.
-    """
-    transcript = db.query(Transcript).filter(Transcript.id == transcript_id).first()
-    if not transcript:
-        return {"verified_count": 0, "new_count": 0, "unmatched": []}
+COURSE_CODE_RE = re.compile(r"\b([A-Z]{2,5})\s*(\d{3,4}[A-Z]?)\b", re.IGNORECASE)
 
-    try:
-        # Load user's scale rows to map letter grades to scores
-        scale_rows = db.query(GradingScaleRow).filter(GradingScaleRow.user_id == student_id).all()
-        
-        # Download and parse PDF
-        # Note: In real app, we would download transcript.transcript_pdf_url from Supabase Storage.
-        # For this logic block, we assume mock parsing has been done or the calling route passes parsed data.
-        # However, to be fully compliant, we can mock it here for testing or read it if available.
-        # Let's assume we can fetch parsed semesters via calling route.
-        # But to have a self-contained reconciliation, let's keep it safe.
-        pass
-    except Exception as e:
-        db.rollback()
-        transcript.parse_status = "failed"
-        db.commit()
-        raise e
-        
-    return {"verified_count": 0, "new_count": 0, "unmatched": []}
+
+def course_code_of(course_name: str) -> Optional[str]:
+    """The course code in a name ('DS101 - Data Structures' -> 'DS101'), or None."""
+    m = COURSE_CODE_RE.search(course_name or "")
+    return (m.group(1) + m.group(2)).upper() if m else None
+
+
+def course_match_keys(course_name: str) -> set:
+    """
+    Keys a course can be recognised by: its code, and its title with
+    punctuation and spacing stripped.
+    """
+    name = (course_name or "").strip()
+    keys = set()
+    m = COURSE_CODE_RE.search(name)
+    if m:
+        keys.add((m.group(1) + m.group(2)).upper())
+        name = name[m.end():]
+    title = re.sub(r"[^a-z0-9]", "", name.lower())
+    if title:
+        keys.add(title)
+    return keys
+
+
+def courses_match(a: str, b: str) -> bool:
+    """
+    Whether two course names refer to the same course.
+
+    Students type "Data Structures"; transcripts say "DS101 - Data Structures".
+    Exact-name matching missed that and inserted a second row for a course the
+    student already had, double-counting its credit hours in their GPA.
+
+    When both names carry a course code, the codes decide — so "CS101 -
+    Programming" and "EE101 - Programming" stay distinct despite the shared
+    title. Otherwise any shared key matches.
+    """
+    code_a, code_b = course_code_of(a), course_code_of(b)
+    if code_a and code_b:
+        return code_a == code_b
+    return bool(course_match_keys(a) & course_match_keys(b))

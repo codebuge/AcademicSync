@@ -128,10 +128,10 @@ export default function TranscriptPage() {
         <div className="glass-panel rounded-2xl p-5 flex flex-col justify-center border" style={{ borderColor: 'rgba(255,255,255,0.1)' }}>
           <div className="flex items-center gap-2 mb-1.5 text-emerald-400">
             <ShieldCheck size={16} />
-            <span className="text-xs font-bold uppercase tracking-wider">Status: Submission Open</span>
+            <span className="text-xs font-bold uppercase tracking-wider">Uploads are open</span>
           </div>
           <p className="text-xs text-slate-400">
-            Semester 2 submission is active. Final deadline: <strong className="text-white">Dec 15th</strong>.
+            You can upload a new transcript at any time.
           </p>
         </div>
       </div>

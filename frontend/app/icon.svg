@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="64" height="64" rx="14" fill="#131a26"/>
+  <g transform="translate(8.5 8.5) scale(.735)">
+    <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <path fill="#fff" d="M0 0h64v64H0z"/>
+      <path d="M26 43C40 43 38 21 56 20" stroke="#000" stroke-width="14"/>
+    </mask>
+    <path mask="url(#gap)" stroke="#fff" d="M8 56 28 8 48 56"/>
+    <path stroke="#34d399" d="M26 43C40 43 38 21 56 20"/>
+  </g>
+</svg>

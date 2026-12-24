@@ -21,34 +21,43 @@ def client():
         yield c
 
 def test_public_gpa_calculator_happy_path(client):
-    # 3 courses with different credit hours and scores
+    # Expectations follow the built-in fallback scale used when no student
+    # grading scale is supplied (score_to_gpa / score_to_letter_grade_default):
+    #   >=91 -> A  4.0   |   >=80 -> A- 3.66   |   >=75 -> B+ 3.3
     payload = {
         "courses": [
-            {"course_name": "CS101", "credit_hours": 3.0, "score": 95.0},  # Grade A, GP 4.0, weighted points = 12.0
-            {"course_name": "MA101", "credit_hours": 4.0, "score": 85.0},  # Grade B, GP 3.0, weighted points = 12.0
-            {"course_name": "EE101", "credit_hours": 2.0, "score": 75.0}   # Grade C, GP 2.0, weighted points = 4.0
+            {"course_name": "CS101", "credit_hours": 3.0, "score": 95.0},  # A,  4.00 -> 12.00
+            {"course_name": "MA101", "credit_hours": 4.0, "score": 85.0},  # A-, 3.66 -> 14.64
+            {"course_name": "EE101", "credit_hours": 2.0, "score": 75.0}   # B+, 3.30 ->  6.60
         ],
         "grading_scale": "4.0"
     }
-    # Total credits = 3.0 + 4.0 + 2.0 = 9.0
-    # Total weighted points = 12.0 + 12.0 + 4.0 = 28.0
-    # GPA = 28.0 / 9.0 = 3.1111... -> round to 3.11
-    
+    # Total credits = 9.0, weighted points = 33.24, GPA = 3.6933 -> 3.69
+
     response = client.post("/api/public/gpa-calculator", json=payload)
     assert response.status_code == 200
     data = response.json()
-    assert data["gpa"] == 3.11
+    assert data["gpa"] == 3.69
     assert data["total_credit_hours"] == 9.0
     assert len(data["course_breakdown"]) == 3
-    
+
     # Verify breakdown
     breakdown = {c["course_name"]: c for c in data["course_breakdown"]}
     assert breakdown["CS101"]["letter_grade"] == "A"
     assert breakdown["CS101"]["grade_points"] == 4.0
-    assert breakdown["MA101"]["letter_grade"] == "B"
-    assert breakdown["MA101"]["grade_points"] == 3.0
-    assert breakdown["EE101"]["letter_grade"] == "C"
-    assert breakdown["EE101"]["grade_points"] == 2.0
+    assert breakdown["MA101"]["letter_grade"] == "A-"
+    assert breakdown["MA101"]["grade_points"] == 3.66
+    assert breakdown["EE101"]["letter_grade"] == "B+"
+    assert breakdown["EE101"]["grade_points"] == 3.3
+
+    # The displayed letter and the points used in the GPA must come from the
+    # same band — a mismatch here is the class of bug that lets a student see
+    # "B+" next to a number computed as a C.
+    from app.services.calculations import score_to_gpa, score_to_letter_grade_default
+    for course in payload["courses"]:
+        row = breakdown[course["course_name"]]
+        assert row["letter_grade"] == score_to_letter_grade_default(course["score"])
+        assert row["grade_points"] == score_to_gpa(course["score"], [])
 
 def test_public_gpa_calculator_empty_courses(client):
     payload = {

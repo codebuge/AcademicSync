@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation'
 import { Navbar } from '@/components/Navbar'
 import CourseRow from '@/components/TryCalculator/CourseRow'
 import ResultCard from '@/components/TryCalculator/ResultCard'
+import { FinalGradeCalculator } from '@/components/FinalGradeCalculator'
+import { DEFAULT_SCALE } from '@/lib/finalGrade'
 import LockedFeaturesPanel from '@/components/TryCalculator/LockedFeaturesPanel'
 import { Plus, Sparkles, Loader2, AlertCircle } from 'lucide-react'
 
@@ -281,6 +283,16 @@ export default function TryCalculatorPage() {
         {calcResult && (
           <LockedFeaturesPanel onSignupClick={handleSignupHandoff} />
         )}
+
+        <section id="final-exam" className="neo-card p-6 space-y-5 scroll-mt-24">
+          <div>
+            <h2 className="text-xl font-bold text-white">What do I need on the final?</h2>
+            <p className="text-sm mt-1 text-slate-400">
+              Enter your marks so far. This uses a common grading scale; with an account you can use your university&apos;s own.
+            </p>
+          </div>
+          <FinalGradeCalculator scale={DEFAULT_SCALE} />
+        </section>
       </main>
     </div>
   )

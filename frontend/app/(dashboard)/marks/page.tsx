@@ -6,9 +6,11 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { createClient } from '@/lib/supabase'
 import { useAppStore } from '@/store/useAppStore'
+import { NextSemesterCard } from '@/components/NextSemesterCard'
 import { MarksTable } from '@/components/MarksTable'
 import { OCRConfirmTable } from '@/components/OCRConfirmTable'
-import { Plus, Camera, Loader2, Upload, AlertCircle, Save, Award, BookOpen, Trash2, CheckCircle } from 'lucide-react'
+import { Plus, Camera, Loader2, Upload, AlertCircle, Save, Award, BookOpen, Trash2, CheckCircle, Download, FileText } from 'lucide-react'
+import Link from 'next/link'
 import type { Mark, OcrExtractedMark, OcrResponse } from '@/types'
 
 const markSchema = z.object({
@@ -131,6 +133,58 @@ export default function MarksPage() {
     }
   }
 
+  const handleExport = async (format: 'csv' | 'json') => {
+    try {
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session) return
+      const res = await fetch(`/api/export?format=${format}`, {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      })
+      if (!res.ok) { setFormError('Export failed'); return }
+      // Blob + object URL: the response needs the auth header, so a plain
+      // <a href> can't fetch it.
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `academicsync-record.${format}`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch {
+      setFormError('Export failed due to network error')
+    }
+  }
+
+  const handleSetRetake = async (markId: string, retakeOfMarkId: string | null) => {
+    try {
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session) return
+      const res = await fetch(`/api/marks/${markId}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        // Only this field, so the backend's retake-only carve-out applies and
+        // the link can be set even on a verified mark.
+        body: JSON.stringify({ retake_of_mark_id: retakeOfMarkId }),
+      })
+      if (res.ok) {
+        const updated = await res.json()
+        setMarks(prev => prev.map(m => (m.id === markId ? updated : m)))
+        setSuccessMsg(retakeOfMarkId ? 'Retake linked — CGPA updated' : 'Retake link removed')
+        setTimeout(() => setSuccessMsg(null), 3000)
+      } else {
+        const err = await res.json().catch(() => ({}))
+        setFormError(err.detail || 'Failed to link retake')
+      }
+    } catch {
+      setFormError('Failed to link retake due to network error')
+    }
+  }
+
   const handleOcrUpload = async (file: File) => {
     if (!['image/png', 'image/jpeg', 'image/webp', 'image/jpg'].includes(file.type)) {
       setOcrError('Invalid file type. Please upload PNG, JPG, or WebP.')
@@ -241,6 +295,8 @@ export default function MarksPage() {
           {successMsg}
         </div>
       )}
+
+      <NextSemesterCard courses={marks} />
 
       {/* Manual Entry view */}
       {activeTab === 'manual' && (
@@ -383,7 +439,23 @@ export default function MarksPage() {
                   <Loader2 size={24} className="animate-spin text-teal-400" />
                 </div>
               ) : (
-                <MarksTable marks={marks} onDeleteMark={handleDeleteMark} />
+                <>
+                <div className="flex justify-end gap-2 mb-3">
+                  <Link href="/report"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-300 px-3 py-1.5 hover:bg-white/10 transition-colors">
+                    <FileText size={13} /> PDF report
+                  </Link>
+                  <button onClick={() => handleExport('csv')}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-300 px-3 py-1.5 hover:bg-white/10 transition-colors">
+                    <Download size={13} /> CSV
+                  </button>
+                  <button onClick={() => handleExport('json')}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-300 px-3 py-1.5 hover:bg-white/10 transition-colors">
+                    <Download size={13} /> JSON
+                  </button>
+                </div>
+                <MarksTable marks={marks} onDeleteMark={handleDeleteMark} onSetRetake={handleSetRetake} />
+                </>
               )}
             </div>
           </div>

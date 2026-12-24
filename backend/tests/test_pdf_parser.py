@@ -1,5 +1,8 @@
 import pytest
-from app.services.pdf_parser import get_grade_points, parse_transcript_pdf, map_grade_to_score, reconcile_transcript
+from app.services.pdf_parser import (
+    get_grade_points, parse_transcript_pdf, map_grade_to_score,
+    course_code_of, courses_match,
+)
 from app.db.models import User, Mark, Transcript, GradingScaleRow
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -102,26 +105,37 @@ class TestMapGradeToScore:
         assert map_grade_to_score("C", scale_rows) == 75.0
 
 
-class TestReconcileTranscript:
-    def test_reconcile_transcript_empty_or_failed_record(self, db):
-        # Create user
-        user = User(id="student-reconcile", email="rec@test.com", role="student", current_semester=2)
-        db.add(user)
-        
-        # Create transcript record
-        transcript = Transcript(
-            id="trans-id",
-            student_id="student-reconcile",
-            transcript_pdf_url="transcripts/student-reconcile/trans.pdf",
-            status="pending",
-            parse_status="pending"
-        )
-        db.add(transcript)
-        db.commit()
+class TestCourseMatching:
+    """
+    Reconciliation used to match on exact lowercased course name, so a
+    student's "Data Structures" and the transcript's "DS101 - Data Structures"
+    were treated as different courses and BOTH kept — double-counting the
+    credit hours in their GPA.
+    """
 
-        # Run reconciliation on empty transcript (should return zero verified counts)
-        res = reconcile_transcript(db, "student-reconcile", "trans-id")
-        
-        assert res["verified_count"] == 0
-        assert res["new_count"] == 0
-        assert len(res["unmatched"]) == 0
+    def test_code_prefixed_transcript_name_matches_plain_entry(self):
+        assert courses_match("Data Structures", "DS101 - Data Structures")
+        assert courses_match("DS101 - Data Structures", "Data Structures")
+
+    def test_same_code_matches_regardless_of_title(self):
+        assert courses_match("DS101", "DS101 - Data Structures")
+        assert courses_match("DS 101 - Data Struct.", "DS101 - Data Structures")
+
+    def test_different_codes_never_match_even_with_the_same_title(self):
+        # Two departments can run a course with the same name.
+        assert not courses_match("CS101 - Programming", "EE101 - Programming")
+
+    def test_different_courses_do_not_match(self):
+        assert not courses_match("Data Structures", "Algorithms")
+
+    def test_punctuation_and_spacing_are_ignored(self):
+        assert courses_match("data  structures", "Data-Structures")
+
+    def test_blank_names_do_not_match_everything(self):
+        assert not courses_match("", "Data Structures")
+        assert not courses_match(None, "Data Structures")
+
+    def test_course_code_extraction(self):
+        assert course_code_of("DS101 - Data Structures") == "DS101"
+        assert course_code_of("DS 101 Data Structures") == "DS101"
+        assert course_code_of("Data Structures") is None

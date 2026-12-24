@@ -6,22 +6,26 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 import logging
 from app.core.config import settings
-from app.db.session import engine
+from app.db.session import engine, ensure_schema
 from app.db.models import Base
 from app.api.endpoints import router as api_router
+from app.api.planning_endpoints import router as planning_router
 from app.services.semester_guard import SemesterGuardBlocked
 
 logger = logging.getLogger(__name__)
 
-# Startup validation: Ensure JWT signing secret is configured
-if not (settings.SUPABASE_JWT_SECRET or settings.SECRET_KEY):
-    raise RuntimeError("Critical Configuration Error: Neither SUPABASE_JWT_SECRET nor SECRET_KEY is set.")
+# Startup validation: login tokens need a secret, or Supabase's public keys
+if not (settings.SUPABASE_JWT_SECRET or settings.SECRET_KEY or settings.SUPABASE_URL):
+    raise RuntimeError("Critical Configuration Error: None of SUPABASE_JWT_SECRET, SECRET_KEY or SUPABASE_URL is set.")
 
 # Initialize Database tables
 try:
     Base.metadata.create_all(bind=engine)
+    # create_all adds missing TABLES but never missing COLUMNS, so an
+    # existing database needs the additive columns applied separately.
+    ensure_schema()
 except Exception as e:
-    logger.warning(f"Database table creation failed on startup: {e}")
+    logger.warning(f"Database schema setup failed on startup: {e}")
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -75,6 +79,8 @@ app.add_middleware(
 
 # Include API endpoints
 app.include_router(api_router, prefix=settings.API_V1_STR)
+# AI Academic Planning & GPA Prediction module
+app.include_router(planning_router, prefix=settings.API_V1_STR, tags=["Academic Planning"])
 
 @app.get("/", tags=["Health Check"])
 def read_root():

@@ -40,7 +40,7 @@ class TestOcrGradingScaleErrorCodes:
         res_mal = parse_grading_scale_table(b"malformed")
         assert res_low["error_code"] != res_mal["error_code"]
 
-    def test_parse_grading_scale_table_mock_parsing(self, monkeypatch):
+    def test_parse_grading_scale_table_mock_parsing(self, monkeypatch, real_png_bytes):
         mock_raw_text = (
             "91% - 100% A 4.00\n"
             "80% - 90% A- 3.66\n"
@@ -49,10 +49,15 @@ class TestOcrGradingScaleErrorCodes:
             "- W Withdrawn\n"
             "- Frz Freeze"
         )
+        # A real PNG: validate_file rejects non-image bytes at the trust
+        # boundary, so a placeholder string never reaches the parser.
+        # GOOGLE_VISION_API_KEY must also be set, or the Vision call (and
+        # therefore the mock) is skipped in favour of built-in sample text.
+        monkeypatch.setenv("GOOGLE_VISION_API_KEY", "test-key")
         monkeypatch.setattr("app.services.ocr._call_vision_api_key", lambda b, k: {
             "textAnnotations": [{"description": mock_raw_text}]
         })
-        res = parse_grading_scale_table(b"valid_image_bytes")
+        res = parse_grading_scale_table(real_png_bytes)
         assert res["flagged"] is False
         rows = res["rows"]
         assert len(rows) == 6

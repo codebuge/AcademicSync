@@ -1,6 +1,43 @@
 import pytest
 import base64
 
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+@pytest.fixture(scope="module")
+def client():
+    """
+    In-process sync client, shadowing conftest's async `client` for this file.
+
+    These tests call the client synchronously (`client.post(...)`), while
+    conftest's fixture is an async httpx client aimed at a live server for the
+    full-journey E2E suite. Overriding here keeps both styles working without
+    rewriting either file's tests.
+    """
+    with TestClient(app) as c:
+        yield c
+
+
+@pytest.fixture(scope="module")
+def auth_headers():
+    """
+    Bearer token for a student.
+
+    No DB seeding needed: get_current_user provisions a missing profile from
+    the token, defaulting the email to "<sub>@example.com", role to "student"
+    and current_semester to 1 — which is what these tests assert against.
+    """
+    from jose import jwt
+
+    from app.core.config import settings
+
+    secret = settings.SUPABASE_JWT_SECRET or settings.SECRET_KEY
+    token = jwt.encode({"sub": "testuser"}, secret, algorithm="HS256")
+    return {"Authorization": "Bearer " + token}
+
+
 @pytest.fixture
 def mock_png_bytes():
     return base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
@@ -72,6 +109,11 @@ class TestUserEndpoints:
         assert response.json()["role"] == "student"
 
     def test_increment_semester(self, client, auth_headers):
+        # Blocked until the current semester has a graded course.
+        assert client.patch("/api/users/me/semester", headers=auth_headers).status_code == 409
+        client.post("/api/marks", json={
+            "course_name": "Intro", "score": 80, "semester": "Semester 1", "credit_hours": 3,
+        }, headers=auth_headers)
         response = client.patch("/api/users/me/semester", headers=auth_headers)
         assert response.status_code == 200
         assert response.json()["current_semester"] == 2
