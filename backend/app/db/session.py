@@ -23,6 +23,16 @@ if settings.DATABASE_URL.startswith("sqlite"):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
+elif engine.dialect.driver == "psycopg2":
+    # Supabase's id columns are uuid, but the models and API use text ids.
+    # Without this the driver returns UUID objects and responses fail.
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _read_uuids_as_text(dbapi_connection, _record):
+        from psycopg2 import extensions
+        uuid_as_text = extensions.new_type((2950,), "UUID_AS_TEXT", lambda value, _cursor: value)
+        extensions.register_type(uuid_as_text, dbapi_connection)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 TestingSessionLocal = SessionLocal
