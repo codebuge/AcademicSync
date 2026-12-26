@@ -88,7 +88,7 @@ test.describe('GPA Try Calculator', () => {
 
     // Check results card
     await expect(page.locator('h3:has-text("Calculation Result")')).toBeVisible();
-    await expect(page.locator('span:has-text("GPA")').locator('xpath=..')).toContainText('3.50');
+    await expect(page.getByText('GPA', { exact: true }).locator('xpath=..')).toContainText('3.50');
   });
 
   test('should support changing scale to 5.0 and Percentage', async ({ page }) => {
@@ -102,7 +102,7 @@ test.describe('GPA Try Calculator', () => {
 
     await page.click('button:has-text("Calculate GPA")');
     
-    await expect(page.locator('span:has-text("GPA")').locator('xpath=..')).toContainText('4.38');
+    await expect(page.getByText('GPA', { exact: true }).locator('xpath=..')).toContainText('4.38');
   });
 
   test('should handle API rate limit error', async ({ page }) => {

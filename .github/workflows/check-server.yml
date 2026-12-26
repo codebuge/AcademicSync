@@ -1,0 +1,17 @@
+name: Check server
+
+on:
+  schedule:
+    - cron: '*/10 * * * *' # Render's free server sleeps after 15 idle minutes
+  workflow_dispatch: # adds a "Run workflow" button
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open the health page
+        # Retries cover the minute a sleeping server needs to wake. The job fails if it never answers.
+        run: curl --fail --silent --show-error --max-time 60 --retry 8 --retry-delay 10 --retry-all-errors https://academicsync-api.onrender.com/health

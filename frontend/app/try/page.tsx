@@ -32,6 +32,8 @@ interface ApiResponse {
   }>
 }
 
+const isFilled = (c: CourseInput) => Boolean(c.courseName.trim() || c.creditHours || c.score)
+
 export default function TryCalculatorPage() {
   const router = useRouter()
   const [scale, setScale] = useState<'4.0' | '5.0' | 'percentage'>('4.0')
@@ -83,6 +85,8 @@ export default function TryCalculatorPage() {
     let hasError = false
 
     courses.forEach((c, idx) => {
+      if (!isFilled(c)) return // blank rows are ignored
+
       // Validate Course Name
       if (!c.courseName.trim()) {
         newErrors[idx].courseName = 'Course name is required'
@@ -118,7 +122,7 @@ export default function TryCalculatorPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          courses: courses.map(c => ({
+          courses: courses.filter(isFilled).map(c => ({
             course_name: c.courseName.trim(),
             credit_hours: parseFloat(c.creditHours),
             score: parseFloat(c.score)
@@ -152,7 +156,7 @@ export default function TryCalculatorPage() {
   const handleSignupHandoff = () => {
     if (!calcResult) return
     const draft = {
-      courses: courses.map(c => ({
+      courses: courses.filter(isFilled).map(c => ({
         course_name: c.courseName.trim(),
         score: parseFloat(c.score),
         credit_hours: parseFloat(c.creditHours),
@@ -165,9 +169,7 @@ export default function TryCalculatorPage() {
     router.push('/signup')
   }
 
-  const hasAtLeastOneFilledRow = courses.some(
-    c => c.courseName.trim() || c.creditHours || c.score
-  )
+  const hasAtLeastOneFilledRow = courses.some(isFilled)
 
   return (
     <div className="min-h-screen pb-24 bg-[#131a26] text-slate-100">

@@ -4,6 +4,16 @@ import { NextRequest, NextResponse } from 'next/server'
 
 const BACKEND_URL = process.env.BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
+// The free backend sleeps when idle and takes up to a minute to wake.
+export const maxDuration = 60
+const WAIT_MS = 55_000
+
+/** Render answers 502/503 itself while the backend wakes. The app never saw the request, so any method is safe to resend. */
+function isWaking(res: Response) {
+  const routing = res.headers.get('x-render-routing') ?? ''
+  return (res.status === 502 || res.status === 503) && (routing === 'no-deploy' || routing.includes('hibernate'))
+}
+
 async function getSupabaseToken(): Promise<string | null> {
   try {
     const cookieStore = await cookies()
@@ -90,7 +100,15 @@ async function proxyRequest(request: NextRequest) {
   }
 
   try {
-    const backendResponse = await fetch(targetUrl, fetchOptions)
+    const deadline = Date.now() + WAIT_MS
+    fetchOptions.signal = AbortSignal.timeout(WAIT_MS)
+    let backendResponse = await fetch(targetUrl, fetchOptions)
+    while (isWaking(backendResponse) && Date.now() < deadline) {
+      await backendResponse.body?.cancel()
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      backendResponse = await fetch(targetUrl, fetchOptions)
+    }
+    if (isWaking(backendResponse)) throw new Error('backend is still waking up')
 
     // Get response body
     const responseBody = await backendResponse.arrayBuffer()
@@ -117,7 +135,7 @@ async function proxyRequest(request: NextRequest) {
   } catch (error) {
     console.error('API proxy error:', error)
     return NextResponse.json(
-      { detail: 'Backend service unavailable' },
+      { detail: 'Our server is not answering yet. It may be waking up, so please wait a minute and try again.' },
       { status: 502 }
     )
   }
